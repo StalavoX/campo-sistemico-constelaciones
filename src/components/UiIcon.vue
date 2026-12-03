@@ -1,6 +1,6 @@
 <script setup lang="ts">
 withDefaults(defineProps<{
-  name: 'spark' | 'plus' | 'copy' | 'menu' | 'close' | 'search' | 'shield' | 'undo' | 'redo' | 'link' | 'grid' | 'center' | 'download' | 'panel' | 'arrow-up-right' | 'trash' | 'up' | 'right' | 'down' | 'left' | 'print' | 'sun' | 'moon';
+  name: 'spark' | 'plus' | 'copy' | 'menu' | 'close' | 'search' | 'shield' | 'undo' | 'redo' | 'link' | 'grid' | 'center' | 'download' | 'panel' | 'arrow-up-right' | 'trash' | 'up' | 'right' | 'down' | 'left' | 'print' | 'sun' | 'moon' | 'select' | 'columns' | 'present' | 'layout' | 'chevron-down' | 'refresh' | 'exit';
   size?: number;
 }>(), {
   size: 18,
@@ -95,6 +95,31 @@ withDefaults(defineProps<{
     </template>
     <template v-else-if="name === 'moon'">
       <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+    </template>
+    <template v-else-if="name === 'select'">
+      <rect x="3" y="3" width="8" height="8" rx="2" />
+      <rect x="13" y="13" width="8" height="8" rx="2" />
+      <path d="M13 7h4a2 2 0 0 1 2 2v1M11 17H7a2 2 0 0 1-2-2v-1" stroke-dasharray="2 2" />
+    </template>
+    <template v-else-if="name === 'columns'">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M12 4v16" />
+    </template>
+    <template v-else-if="name === 'present'">
+      <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
+    </template>
+    <template v-else-if="name === 'exit'">
+      <path d="M9 4v4a1 1 0 0 1-1 1H4M15 4v4a1 1 0 0 0 1 1h4M20 15h-4a1 1 0 0 0-1 1v4M4 15h4a1 1 0 0 1 1 1v4" />
+    </template>
+    <template v-else-if="name === 'layout'">
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <path d="M3 9h18M9 21V9" />
+    </template>
+    <template v-else-if="name === 'chevron-down'">
+      <path d="m6 9 6 6 6-6" />
+    </template>
+    <template v-else-if="name === 'refresh'">
+      <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" />
     </template>
     <template v-else>
       <path v-if="name === 'up'" d="m6 14 6-6 6 6" />

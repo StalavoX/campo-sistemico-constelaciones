@@ -1,92 +1,96 @@
-const CACHE_NAME = 'campo-sistemico-v8';
+// La compilación reemplaza __BUILD_ID__ por un identificador único (ver vite.config.ts),
+// así cada publicación renueva la caché y la app instalada muestra el aviso de nueva versión.
+const CACHE_NAME = 'campo-sistemico-__BUILD_ID__';
+
+// Archivos imprescindibles: si alguno falla, la instalación offline no es válida.
 const CORE_ASSETS = [
   './',
   './manifest.webmanifest',
   './icon.svg',
-  './sapiens/manifest.json',
-  './sprites-3x3/manifest.json',
 ];
+
+// Catálogos de imágenes: se guardan de forma tolerante (una imagen que falle
+// no impide que el resto de la app quede disponible sin conexión).
+const IMAGE_CATALOGS = [
+  { manifest: './twemoji/manifest.json', prefix: './twemoji/', pattern: /\.svg$/i },
+  { manifest: './sapiens/manifest.json', prefix: './sapiens/', pattern: /\.(?:svg|png|jpe?g|webp|gif)$/i },
+  { manifest: './sprites-3x3/manifest.json', prefix: './sprites-3x3/', pattern: /\.(?:svg|png|jpe?g|webp|gif)$/i },
+];
+
+function scopedUrl(path) {
+  return new URL(path, self.registration.scope);
+}
+
+async function cacheAppShell(cache) {
+  await cache.addAll(CORE_ASSETS.map(scopedUrl));
+  const shellResponse = await fetch(scopedUrl('./'), { cache: 'no-cache' });
+  const shellMarkup = await shellResponse.text();
+  const bundlePaths = [...shellMarkup.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g)].map((match) => match[1]);
+  await cache.addAll(bundlePaths.map(scopedUrl));
+}
+
+async function cacheImageCatalog(cache, { manifest, prefix, pattern }) {
+  try {
+    const response = await fetch(scopedUrl(manifest), { cache: 'no-cache' });
+    if (!response.ok) return;
+    await cache.put(scopedUrl(manifest), response.clone());
+    const paths = await response.json();
+    if (!Array.isArray(paths)) return;
+    const valid = paths.filter((path) => typeof path === 'string' && path.startsWith(prefix) && pattern.test(path));
+    const results = await Promise.allSettled(valid.map((path) => cache.add(scopedUrl(path))));
+    const failed = results.filter((result) => result.status === 'rejected').length;
+    if (failed) console.warn(`[sw] ${failed} imágenes de ${prefix} no se pudieron guardar para uso offline.`);
+  } catch (error) {
+    console.warn(`[sw] No se pudo guardar el catálogo ${manifest} para uso offline.`, error);
+  }
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await cache.addAll(CORE_ASSETS);
-      const shellResponse = await fetch('./');
-      const shellMarkup = await shellResponse.clone().text();
-      const bundlePaths = [...shellMarkup.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g)]
-        .map((match) => match[1]);
-      await Promise.all(bundlePaths.map(async (path) => {
-        const url = new URL(path, self.registration.scope);
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`No se pudo almacenar ${path} para uso offline.`);
-        await cache.put(url, response);
-      }));
-      const iconManifestResponse = await fetch('./twemoji/manifest.json');
-      if (!iconManifestResponse.ok) throw new Error('No se pudo cargar el catálogo de iconos para uso offline.');
-      const iconPaths = await iconManifestResponse.json();
-      if (!Array.isArray(iconPaths) || iconPaths.some((path) => typeof path !== 'string' || !path.startsWith('./twemoji/') || !path.endsWith('.svg'))) {
-        throw new Error('El catálogo de iconos offline no es válido.');
-      }
-      await cache.addAll(iconPaths.map((path) => new URL(path, self.registration.scope)));
-      const sapiensManifestResponse = await fetch('./sapiens/manifest.json');
-      if (!sapiensManifestResponse.ok) throw new Error('No se pudo cargar el catálogo Sapiens para uso offline.');
-      const sapiensPaths = await sapiensManifestResponse.json();
-      if (!Array.isArray(sapiensPaths) || sapiensPaths.some((path) =>
-        typeof path !== 'string' ||
-        !path.startsWith('./sapiens/') ||
-        !/\.(?:svg|png|jpe?g|webp|gif)$/i.test(path)
-      )) {
-        throw new Error('El catálogo Sapiens offline no es válido.');
-      }
-      await cache.addAll(sapiensPaths.map((path) => new URL(path, self.registration.scope)));
-
-      const spriteSheetManifestResponse = await fetch('./sprites-3x3/manifest.json');
-      if (!spriteSheetManifestResponse.ok) throw new Error('No se pudo cargar el catálogo de sprites para uso offline.');
-      const spriteSheetPaths = await spriteSheetManifestResponse.json();
-      if (!Array.isArray(spriteSheetPaths) || spriteSheetPaths.some((path) =>
-        typeof path !== 'string' ||
-        !path.startsWith('./sprites-3x3/') ||
-        !/\.(?:svg|png|jpe?g|webp|gif)$/i.test(path)
-      )) {
-        throw new Error('El catálogo de sprites offline no es válido.');
-      }
-      await cache.addAll(spriteSheetPaths.map((path) => new URL(path, self.registration.scope)));
+      await cacheAppShell(cache);
+      await Promise.all(IMAGE_CATALOGS.map((catalog) => cacheImageCatalog(cache, catalog)));
     }),
   );
   self.skipWaiting();
 });
 
+async function deleteOldCaches() {
+  const keys = await caches.keys();
+  await Promise.all(keys.filter((key) => key.startsWith('campo-sistemico-') && key !== CACHE_NAME).map((key) => caches.delete(key)));
+}
+
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))))
-      .then(() => self.clients.claim()),
-  );
+  event.waitUntil(deleteOldCaches().then(() => self.clients.claim()));
 });
 
-self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET' || new URL(event.request.url).origin !== self.location.origin) return;
-
-  const url = new URL(event.request.url);
-  const isStaticAsset = url.pathname.includes('/twemoji/') ||
+function isStaticAsset(url) {
+  // Los catálogos (manifest.json) cambian al agregar figuras: van por red primero.
+  if (url.pathname.endsWith('/manifest.json') || url.pathname.endsWith('.webmanifest')) return false;
+  return url.pathname.includes('/twemoji/') ||
     url.pathname.includes('/sapiens/') ||
     url.pathname.includes('/sprites-3x3/') ||
     url.pathname.includes('/assets/') ||
-    url.pathname.endsWith('.svg') ||
-    url.pathname.endsWith('.png') ||
-    url.pathname.endsWith('.css') ||
-    url.pathname.endsWith('.js');
+    /\.(?:svg|png|jpe?g|webp|gif|css|js)$/i.test(url.pathname);
+}
 
-  // Estrategia Cache-First para recursos inmutables y estáticos
-  if (isStaticAsset) {
+async function putInCache(request, response) {
+  if (!response.ok) return;
+  const cache = await caches.open(CACHE_NAME);
+  await cache.put(request, response);
+}
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+
+  // Cache-first para recursos estáticos (los bundles de Vite llevan hash en el nombre).
+  if (isStaticAsset(url)) {
     event.respondWith(
       caches.match(event.request, { ignoreVary: true }).then((cached) => {
         if (cached) return cached;
         return fetch(event.request).then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
+          event.waitUntil(putInCache(event.request, response.clone()));
           return response;
         });
       }),
@@ -94,21 +98,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Estrategia Network-First con fallback a caché para navegación y documentos
+  // La versión anterior puede seguir escribiendo en su caché unos segundos tras la
+  // actualización: al abrir la app se limpian las cachés que hayan quedado.
+  if (event.request.mode === 'navigate') event.waitUntil(deleteOldCaches());
+
+  // Network-first con respaldo en caché para navegación, documentos y catálogos.
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-        }
+        event.waitUntil(putInCache(event.request, response.clone()));
         return response;
       })
       .catch(async () => {
         const cached = await caches.match(event.request, { ignoreVary: true });
         if (cached) return cached;
         if (event.request.mode === 'navigate') {
-          const shell = await caches.match('./');
+          const shell = await caches.match(scopedUrl('./'));
           if (shell) return shell;
         }
         return new Response('Sin conexión y recurso no disponible localmente.', {

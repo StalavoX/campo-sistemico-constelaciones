@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatClockPosition, getClockHour, getOrientationLabel, getTwemojiAssetFilename, getZone, normalizeOrientation, validateSession } from './utils';
+import { clampToField, formatClockPosition, getClockHour, getOrientationLabel, getTwemojiAssetFilename, getZone, normalizeOrientation, validateSession } from './utils';
 
 const validSession = {
   id: 'session-1',
@@ -186,5 +186,35 @@ describe('dirección de la mirada', () => {
       ],
     });
     expect(result.nodes.map((node) => node.rotation)).toEqual([90, 0]);
+  });
+});
+
+describe('notas, estado y sesión de origen', () => {
+  it('conserva notas y estado válidos de las figuras', () => {
+    const result = validateSession({
+      ...validSession,
+      sourceSessionId: 'session-0',
+      nodes: [
+        { ...validSession.nodes[0], notes: 'Siente calor en el pecho', status: 'excluded' },
+        { ...validSession.nodes[1], status: 'present' },
+      ],
+    });
+    expect(result.sourceSessionId).toBe('session-0');
+    expect(result.nodes[0]?.notes).toBe('Siente calor en el pecho');
+    expect(result.nodes[0]?.status).toBe('excluded');
+    expect(result.nodes[1]?.status).toBeUndefined();
+  });
+
+  it('descarta estados desconocidos', () => {
+    const result = validateSession({
+      ...validSession,
+      nodes: [{ ...validSession.nodes[0], status: 'otro' }, validSession.nodes[1]],
+    });
+    expect(result.nodes[0]?.status).toBeUndefined();
+  });
+
+  it('mantiene las posiciones dentro del reloj', () => {
+    expect(clampToField(960, 960)).toEqual({ x: 830, y: 830 });
+    expect(clampToField(500, 520)).toEqual({ x: 500, y: 520 });
   });
 });

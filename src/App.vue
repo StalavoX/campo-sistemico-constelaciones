@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import CompareView from './components/CompareView.vue';
 import FieldBoard from './components/FieldBoard.vue';
+import SessionPicker from './components/SessionPicker.vue';
 import SpriteCatalog from './components/SpriteCatalog.vue';
+import TemplatePicker from './components/TemplatePicker.vue';
 import UiIcon from './components/UiIcon.vue';
 import { loadPreloadedSpriteLibrary, restoreLegacySpriteNodes } from './data/sprites';
+import { buildTemplateNodes, sessionTemplates } from './data/templates';
+import { updateAvailable } from './pwa';
 import { listSessions, removeSession, saveAllSessions, saveSession } from './storage';
-import type { FieldLine, FieldNode, Session, SpriteLibraryItem } from './types';
-import { spriteDirections } from './types';
-import { cloneState, createSession, formatClockPosition, getOrientationLabel, getTwemojiAssetPath, validateSession } from './utils';
+import type { FieldLine, FieldNode, FigureStatus, Session, SpriteLibraryItem } from './types';
+import { figureStatusOptions, spriteDirections } from './types';
+import { clampToField, cloneState, createSession, formatClockPosition, getOrientationLabel, getTwemojiAssetPath, NODE_NOTES_LIMIT, validateSession } from './utils';
 
 type Snapshot = { nodes: FieldNode[]; lines: FieldLine[] };
 type InstallEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> };
@@ -16,8 +21,21 @@ const session = ref<Session>(createSession('Mi primera sesión'));
 const sessions = ref<Session[]>([]);
 const spriteLibrary = ref<SpriteLibraryItem[]>([]);
 const spriteLibraryCount = computed(() => spriteLibrary.value.filter((item) => item.isLibraryPrimary !== false).length);
-const selectedNodeId = ref<string | null>(null);
+const selectedNodeIds = ref<string[]>([]);
+/** Figura seleccionada cuando hay exactamente una; asignarla reemplaza la selección. */
+const selectedNodeId = computed<string | null>({
+  get: () => (selectedNodeIds.value.length === 1 ? selectedNodeIds.value[0]! : null),
+  set: (id) => { selectedNodeIds.value = id ? [id] : []; },
+});
 const selectedLineId = ref<string | null>(null);
+const multiSelectMode = ref(false);
+const presenting = ref(false);
+const templatePickerMode = ref<'new' | 'current' | null>(null);
+const compareOpen = ref(false);
+const exportCompareBoard = ref(false);
+const mainBoardHost = ref<HTMLElement | null>(null);
+const exportStage = ref<HTMLElement | null>(null);
+const reportCompareImage = ref('');
 const connectMode = ref(false);
 const firstConnectionNode = ref<string | null>(null);
 const snapToGrid = ref(false);
@@ -44,8 +62,11 @@ const reportVisible = ref(false);
 const reportImage = ref('');
 const importInput = ref<HTMLInputElement | null>(null);
 const importBackupInput = ref<HTMLInputElement | null>(null);
+const nodeNameInput = ref<HTMLInputElement | null>(null);
 let saveTimer = 0;
 let toastTimer = 0;
+let keyboardMoveTimer = 0;
+const HISTORY_LIMIT = 100;
 const history = ref<Snapshot[]>([]);
 const historyIndex = ref(-1);
 
@@ -97,12 +118,22 @@ function commitHistory() {
   if (JSON.stringify(history.value[historyIndex.value]) === JSON.stringify(next)) return;
   history.value = history.value.slice(0, historyIndex.value + 1);
   history.value.push(next);
+  if (history.value.length > HISTORY_LIMIT) history.value.splice(0, history.value.length - HISTORY_LIMIT);
   historyIndex.value = history.value.length - 1;
 }
 
+// Los movimientos con flechas se agrupan en un solo paso de historial.
+function flushKeyboardMove() {
+  if (!keyboardMoveTimer) return;
+  window.clearTimeout(keyboardMoveTimer);
+  keyboardMoveTimer = 0;
+  commitHistory();
+}
+
 function cleanDanglingSelection() {
-  if (selectedNodeId.value && !session.value.nodes.some((n) => n.id === selectedNodeId.value)) {
-    selectedNodeId.value = null;
+  const existing = new Set(session.value.nodes.map((node) => node.id));
+  if (selectedNodeIds.value.some((id) => !existing.has(id))) {
+    selectedNodeIds.value = selectedNodeIds.value.filter((id) => existing.has(id));
   }
   if (selectedLineId.value && !session.value.lines.some((l) => l.id === selectedLineId.value)) {
     selectedLineId.value = null;
@@ -110,6 +141,7 @@ function cleanDanglingSelection() {
 }
 
 function undo() {
+  flushKeyboardMove();
   if (historyIndex.value <= 0) return;
   historyIndex.value -= 1;
   Object.assign(session.value, cloneState(history.value[historyIndex.value]!));
@@ -117,6 +149,7 @@ function undo() {
 }
 
 function redo() {
+  flushKeyboardMove();
   if (historyIndex.value >= history.value.length - 1) return;
   historyIndex.value += 1;
   Object.assign(session.value, cloneState(history.value[historyIndex.value]!));
@@ -143,6 +176,8 @@ async function persistSession() {
   }
 }
 
+let watchedSessionId = session.value.id;
+
 watch(() => JSON.stringify({
   id: session.value.id,
   name: session.value.name,
@@ -153,9 +188,18 @@ watch(() => JSON.stringify({
   consent: session.value.consent,
   notes: session.value.notes,
   closing: session.value.closing,
+  sourceSessionId: session.value.sourceSessionId,
   nodes: session.value.nodes,
   lines: session.value.lines,
-}), scheduleSave);
+}), () => {
+  // Cambiar de sesión (abrir, crear, duplicar, importar) no cuenta como edición:
+  // así abrir una sesión no altera su fecha ni su orden en la lista.
+  if (session.value.id !== watchedSessionId) {
+    watchedSessionId = session.value.id;
+    return;
+  }
+  scheduleSave();
+});
 
 function addSpriteNode(sprite: SpriteLibraryItem) {
   const index = session.value.nodes.length;
@@ -184,7 +228,7 @@ function restoreSessionSpritePreviews(source: Session): Session {
   return { ...source, nodes: restoreLegacySpriteNodes(source.nodes, library) };
 }
 
-function activateNode(id: string) {
+function activateNode(id: string, additive = false) {
   if (!id) {
     selectedNodeId.value = null;
     selectedLineId.value = null;
@@ -192,7 +236,13 @@ function activateNode(id: string) {
     return;
   }
   if (!connectMode.value) {
-    selectedNodeId.value = id;
+    if (additive) {
+      selectedNodeIds.value = selectedNodeIds.value.includes(id)
+        ? selectedNodeIds.value.filter((item) => item !== id)
+        : [...selectedNodeIds.value, id];
+    } else {
+      selectedNodeId.value = id;
+    }
     selectedLineId.value = null;
     showDetails.value = true;
     return;
@@ -227,20 +277,23 @@ function activateNode(id: string) {
 function toggleConnect() {
   connectMode.value = !connectMode.value;
   firstConnectionNode.value = null;
+  if (connectMode.value) multiSelectMode.value = false;
   if (connectMode.value) showToast('Elige dos elementos para conectarlos.');
 }
 
 function moveNode(id: string, x: number, y: number) {
   const node = session.value.nodes.find((item) => item.id === id);
   if (node) {
-    node.x = Math.min(960, Math.max(40, x));
-    node.y = Math.min(960, Math.max(40, y));
+    const next = clampToField(x, y);
+    node.x = next.x;
+    node.y = next.y;
   }
 }
 
 function handleStagePointerDown(event: PointerEvent) {
   const target = event.target as HTMLElement | null;
-  if (target?.closest('[data-node-id], [data-line-id], button, a, input, textarea, .board-zoom-controls, .canvas-toolbar')) {
+  // El tablero gestiona sus propios clics (incluido el desplazamiento con zoom).
+  if (target?.closest('.board-wrap, [data-node-id], [data-line-id], button, a, input, textarea, .canvas-toolbar, .presentation-bar')) {
     return;
   }
   if (!connectMode.value) {
@@ -250,28 +303,157 @@ function handleStagePointerDown(event: PointerEvent) {
   }
 }
 
-function editNodeLabel(id: string) {
-  const node = session.value.nodes.find((item) => item.id === id);
-  if (!node) return;
-  const current = node.name || '';
-  const result = window.prompt('Escribe cualquier información, rol o nombre para esta figura:', current);
-  if (result !== null) {
-    node.name = result.trim();
-    commitHistory();
-  }
+async function editNodeLabel(id: string) {
+  if (!session.value.nodes.some((item) => item.id === id)) return;
+  selectedNodeId.value = id;
+  selectedLineId.value = null;
+  showDetails.value = true;
+  await nextTick();
+  nodeNameInput.value?.focus();
+  nodeNameInput.value?.select();
 }
 
 function deleteSelected() {
-  if (selectedNodeId.value) {
-    session.value.nodes = session.value.nodes.filter((node) => node.id !== selectedNodeId.value);
-    session.value.lines = session.value.lines.filter((line) => line.from !== selectedNodeId.value && line.to !== selectedNodeId.value);
-    selectedNodeId.value = null;
+  if (selectedNodeIds.value.length) {
+    const removed = new Set(selectedNodeIds.value);
+    session.value.nodes = session.value.nodes.filter((node) => !removed.has(node.id));
+    session.value.lines = session.value.lines.filter((line) => !removed.has(line.from) && !removed.has(line.to));
+    selectedNodeIds.value = [];
     commitHistory();
+    if (removed.size > 1) showToast(`Se eliminaron ${removed.size} figuras.`);
   } else if (selectedLineId.value) {
     session.value.lines = session.value.lines.filter((line) => line.id !== selectedLineId.value);
     selectedLineId.value = null;
     commitHistory();
   }
+}
+
+/** Duplica las figuras seleccionadas (y los vínculos entre ellas) y selecciona las copias. */
+function duplicateSelected() {
+  if (!selectedNodeIds.value.length) return;
+  const chosen = new Set(selectedNodeIds.value);
+  const idMap = new Map<string, string>();
+  const copies: FieldNode[] = [];
+  for (const node of session.value.nodes) {
+    if (!chosen.has(node.id)) continue;
+    const copy = cloneState(node);
+    copy.id = crypto.randomUUID();
+    const position = clampToField(node.x + 40, node.y + 40);
+    copy.x = position.x;
+    copy.y = position.y;
+    idMap.set(node.id, copy.id);
+    copies.push(copy);
+  }
+  const lineCopies = session.value.lines
+    .filter((line) => idMap.has(line.from) && idMap.has(line.to))
+    .map((line) => ({ ...cloneState(line), id: crypto.randomUUID(), from: idMap.get(line.from)!, to: idMap.get(line.to)! }));
+  session.value.nodes.push(...copies);
+  session.value.lines.push(...lineCopies);
+  selectedNodeIds.value = copies.map((node) => node.id);
+  selectedLineId.value = null;
+  commitHistory();
+  showToast(copies.length === 1 ? 'Figura duplicada.' : `Se duplicaron ${copies.length} figuras.`);
+}
+
+function selectAllNodes() {
+  selectedNodeIds.value = session.value.nodes.map((node) => node.id);
+  selectedLineId.value = null;
+  showDetails.value = true;
+}
+
+const selectedNodes = computed(() => {
+  const chosen = new Set(selectedNodeIds.value);
+  return session.value.nodes.filter((node) => chosen.has(node.id));
+});
+
+function setStatus(nodes: FieldNode[], status: FigureStatus) {
+  for (const node of nodes) {
+    if (status === 'present') delete node.status;
+    else node.status = status;
+  }
+  commitHistory();
+}
+
+function statusLabel(node: FieldNode) {
+  return figureStatusOptions.find((option) => option.value === (node.status ?? 'present'))?.label ?? 'Presente';
+}
+
+function toggleMultiSelect() {
+  multiSelectMode.value = !multiSelectMode.value;
+  if (multiSelectMode.value) {
+    connectMode.value = false;
+    firstConnectionNode.value = null;
+    showToast('Toca las figuras para agregarlas o quitarlas de la selección.');
+  }
+}
+
+// ---- Plantillas ---------------------------------------------------------------
+async function chooseTemplate(templateId: string | null) {
+  const mode = templatePickerMode.value;
+  templatePickerMode.value = null;
+  const template = sessionTemplates.find((item) => item.id === templateId) ?? null;
+  const nodes = template ? buildTemplateNodes(template, spriteLibrary.value) : [];
+  if (mode === 'new') {
+    const name = template ? `${template.name} · ${new Date().toLocaleDateString('es')}` : `Sesión ${new Date().toLocaleDateString('es')}`;
+    await createNewSession(name, nodes);
+  } else if (template) {
+    session.value.nodes.push(...nodes);
+    selectedNodeIds.value = nodes.map((node) => node.id);
+    selectedLineId.value = null;
+    commitHistory();
+    showToast(`Plantilla «${template.name}» agregada.`);
+  }
+}
+
+// ---- Comparación --------------------------------------------------------------
+const compareSession = computed(() =>
+  session.value.sourceSessionId
+    ? sessions.value.find((item) => item.id === session.value.sourceSessionId && item.id !== session.value.id) ?? null
+    : null,
+);
+
+function setCompareSource(id: string) {
+  session.value.sourceSessionId = id;
+}
+
+// ---- Modo presentación ----------------------------------------------------------
+async function enterPresentation() {
+  presenting.value = true;
+  showCatalog.value = false;
+  showDetails.value = false;
+  connectMode.value = false;
+  firstConnectionNode.value = null;
+  try {
+    if (document.fullscreenEnabled && !document.fullscreenElement) await document.documentElement.requestFullscreen();
+  } catch {
+    // Sin pantalla completa (p. ej. iPhone) el modo presentación sigue funcionando dentro de la ventana.
+  }
+}
+
+async function exitPresentation() {
+  presenting.value = false;
+  if (document.fullscreenElement) {
+    try {
+      await document.exitFullscreen();
+    } catch {
+      // noop
+    }
+  }
+}
+
+function onFullscreenChange() {
+  if (!document.fullscreenElement && presenting.value) presenting.value = false;
+}
+
+// ---- Nueva versión ---------------------------------------------------------------
+function dismissUpdate() {
+  updateAvailable.value = false;
+}
+
+async function reloadForUpdate() {
+  window.clearTimeout(saveTimer);
+  await persistSession();
+  window.location.reload();
 }
 
 function deleteLineById(lineId: string) {
@@ -303,12 +485,14 @@ function applyLinePreset(preset: typeof relationshipPresets[number]) {
   commitHistory();
 }
 
-async function createNewSession() {
+async function createNewSession(name = `Sesión ${new Date().toLocaleDateString('es')}`, nodes: FieldNode[] = []) {
   window.clearTimeout(saveTimer);
   await persistSession();
-  const next = createSession(`Sesión ${new Date().toLocaleDateString('es')}`);
+  const next = createSession(name);
+  next.nodes = nodes;
   session.value = next;
   sessions.value.unshift(cloneState(next));
+  await persistSession();
   resetHistory();
   selectedNodeId.value = null;
   selectedLineId.value = null;
@@ -320,16 +504,19 @@ async function duplicateSession() {
   const copy = cloneState(session.value);
   copy.id = crypto.randomUUID();
   copy.name = `${copy.name} (Solución)`;
+  copy.sourceSessionId = session.value.id;
   copy.createdAt = new Date().toISOString();
   copy.updatedAt = copy.createdAt;
   session.value = copy;
   sessions.value.unshift(cloneState(copy));
+  await persistSession();
   resetHistory();
-  showToast('Se duplicó la constelación como imagen de solución.');
+  selectedNodeId.value = null;
+  selectedLineId.value = null;
+  showToast('Se duplicó la constelación. Usa «Comparar» para verla junto a la imagen inicial.');
 }
 
-async function switchSession(event: Event) {
-  const id = (event.target as HTMLSelectElement).value;
+async function switchSession(id: string) {
   const chosen = sessions.value.find((item) => item.id === id);
   if (!chosen || chosen.id === session.value.id) return;
   window.clearTimeout(saveTimer);
@@ -403,9 +590,14 @@ async function importJson(event: Event) {
     imported.name = `${imported.name} (importada)`;
     imported.createdAt = new Date().toISOString();
     imported.updatedAt = imported.createdAt;
+    window.clearTimeout(saveTimer);
+    await persistSession();
     session.value = imported;
     sessions.value.unshift(cloneState(imported));
+    await persistSession();
     resetHistory();
+    selectedNodeId.value = null;
+    selectedLineId.value = null;
     showToast('Sesión importada correctamente.');
   } catch (error) {
     showToast(`No se pudo importar: ${error instanceof Error ? error.message : 'archivo inválido'}`);
@@ -445,8 +637,23 @@ async function importBackup(event: Event) {
   }
 }
 
-async function svgDataUrl(): Promise<string> {
-  const svg = document.querySelector<SVGSVGElement>('.field-board');
+async function imageToDataUrl(source: string): Promise<string> {
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`No se pudo cargar la imagen del tablero (${source}).`);
+  const blob = await response.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error ?? new Error(`No se pudo leer la imagen (${source}).`));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function mainBoardSvg(): SVGSVGElement | null {
+  return mainBoardHost.value?.querySelector<SVGSVGElement>('svg.field-board') ?? null;
+}
+
+async function svgDataUrl(svg: SVGSVGElement | null = mainBoardSvg()): Promise<string> {
   if (!svg) throw new Error('No se encontró el tablero para exportar.');
   const clone = svg.cloneNode(true) as SVGSVGElement;
   clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
@@ -459,10 +666,17 @@ async function svgDataUrl(): Promise<string> {
   clone.querySelectorAll('.node-selected, .relation-selected, .node-connect-source').forEach((el) => {
     el.classList.remove('node-selected', 'relation-selected', 'node-connect-source');
   });
-  clone.querySelectorAll('.relation-hitbox, .connect-pulse').forEach((el) => el.remove());
-  clone.querySelectorAll('[stroke="#fbbf24"]').forEach((circle) => {
-    circle.setAttribute('stroke', '#f8fafc');
-    circle.setAttribute('stroke-width', '3');
+  // Quitar controles de edición que no forman parte del mapa
+  clone.querySelectorAll('.relation-hitbox, .connect-pulse, .relation-delete-btn, .node-label-empty')
+    .forEach((el) => el.remove());
+  clone.querySelectorAll('[stroke="#fbbf24"]').forEach((element) => {
+    // Halo de selección de los personajes: se elimina. Borde de los iconos: vuelve a su color normal.
+    if (element.getAttribute('fill') === 'none') {
+      element.remove();
+      return;
+    }
+    element.setAttribute('stroke', '#f8fafc');
+    element.setAttribute('stroke-width', '3');
   });
 
   const styles = document.createElementNS('http://www.w3.org/2000/svg', 'style');
@@ -471,16 +685,22 @@ async function svgDataUrl(): Promise<string> {
     .clock-hour-label text { fill: ${isDark.value ? '#c7d2fe' : '#312e81'}; text-anchor: middle; font: 600 18px Arial, sans-serif; }
     .node-label rect { fill: ${isDark.value ? '#080d19' : '#ffffff'}; fill-opacity: .95; stroke: #94a3b8; stroke-opacity: .42; }
     .node-label text { fill: ${isDark.value ? '#f8fafc' : '#0f172a'}; text-anchor: middle; font: 600 18px Arial, sans-serif; }
+    .node-label text.node-label-sub { fill: ${isDark.value ? '#cbd5e1' : '#475569'}; font: 500 13px Arial, sans-serif; }
+    .clock-cardinal-label { fill: ${isDark.value ? '#818cf8' : '#4f46e5'}; opacity: .7; font: 700 13px Arial, sans-serif; letter-spacing: 2.5px; text-transform: uppercase; }
+    .relation-badge text { text-anchor: middle; font: 600 13px Arial, sans-serif; }
+    .relation-badge text.relation-phrase-text { font: italic 500 11px Arial, sans-serif; }
     .board-center { fill: #818cf8; stroke: ${isDark.value ? '#e0e7ff' : '#312e81'}; stroke-width: 3; }
   `;
   clone.insertBefore(styles, clone.firstChild);
+  // Incrusta cada imagen como data URL con su tipo real (PNG, SVG, WebP…);
+  // una misma imagen usada por varias figuras se descarga una sola vez.
+  const embedded = new Map<string, Promise<string>>();
   await Promise.all(Array.from(clone.querySelectorAll('image')).map(async (image) => {
     const source = image.getAttribute('href');
     if (!source) throw new Error('Un icono del tablero no tiene una ruta de imagen.');
     if (source.startsWith('data:')) return;
-    const response = await fetch(source);
-    if (!response.ok) throw new Error(`No se pudo cargar el icono del tablero (${source}).`);
-    image.setAttribute('href', `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await response.text())}`);
+    if (!embedded.has(source)) embedded.set(source, imageToDataUrl(source));
+    image.setAttribute('href', await embedded.get(source)!);
   }));
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`;
 }
@@ -509,6 +729,15 @@ async function exportPng() {
 async function printReport() {
   try {
     reportImage.value = await svgDataUrl();
+    reportCompareImage.value = '';
+    if (compareSession.value) {
+      // Se dibuja el tablero de la imagen inicial fuera de pantalla para incluirlo en el informe.
+      exportCompareBoard.value = true;
+      await nextTick();
+      const svg = exportStage.value?.querySelector<SVGSVGElement>('svg.field-board') ?? null;
+      if (svg) reportCompareImage.value = await svgDataUrl(svg);
+      exportCompareBoard.value = false;
+    }
     reportVisible.value = true;
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     window.print();
@@ -516,13 +745,23 @@ async function printReport() {
     showToast(`No se pudo preparar el informe: ${error instanceof Error ? error.message : 'error desconocido'}`);
   } finally {
     reportVisible.value = false;
+    exportCompareBoard.value = false;
   }
 }
 
 function handleKeydown(event: KeyboardEvent) {
+  // Con un diálogo abierto, los atajos del tablero no aplican (cada diálogo maneja su Escape).
+  if (templatePickerMode.value || compareOpen.value) return;
   const target = event.target as HTMLElement;
-  const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target.isContentEditable;
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+  const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.isContentEditable;
+  const modifier = event.ctrlKey || event.metaKey;
+  if (!typing && modifier && event.key.toLowerCase() === 'd') {
+    event.preventDefault();
+    duplicateSelected();
+  } else if (!typing && modifier && event.key.toLowerCase() === 'a') {
+    event.preventDefault();
+    selectAllNodes();
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
     event.preventDefault();
     event.shiftKey ? redo() : undo();
   } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') {
@@ -532,19 +771,26 @@ function handleKeydown(event: KeyboardEvent) {
     event.preventDefault();
     window.clearTimeout(saveTimer);
     void persistSession();
-  } else if (!typing && selectedNodeId.value && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
-    const node = session.value.nodes.find((item) => item.id === selectedNodeId.value);
-    if (!node) return;
+  } else if (!typing && selectedNodes.value.length && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
     event.preventDefault();
     const step = snapToGrid.value ? 20 : 10;
-    if (event.key === 'ArrowUp') node.y = Math.max(40, node.y - step);
-    if (event.key === 'ArrowDown') node.y = Math.min(960, node.y + step);
-    if (event.key === 'ArrowLeft') node.x = Math.max(40, node.x - step);
-    if (event.key === 'ArrowRight') node.x = Math.min(960, node.x + step);
-    commitHistory();
+    const dx = event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0;
+    const dy = event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0;
+    for (const node of selectedNodes.value) {
+      const next = clampToField(node.x + dx, node.y + dy);
+      node.x = next.x;
+      node.y = next.y;
+    }
+    window.clearTimeout(keyboardMoveTimer);
+    keyboardMoveTimer = window.setTimeout(flushKeyboardMove, 600);
   } else if (!typing && (event.key === 'Delete' || event.key === 'Backspace')) {
     deleteSelected();
   } else if (event.key === 'Escape') {
+    if (presenting.value) {
+      void exitPresentation();
+      return;
+    }
+    multiSelectMode.value = false;
     selectedNodeId.value = null;
     selectedLineId.value = null;
     connectMode.value = false;
@@ -566,6 +812,7 @@ function onBeforeInstall(event: Event) {
 onMounted(async () => {
   window.addEventListener('keydown', handleKeydown);
   window.addEventListener('beforeinstallprompt', onBeforeInstall);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
   try {
     spriteLibrary.value = await loadPreloadedSpriteLibrary();
   } catch (error) {
@@ -590,13 +837,15 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  document.removeEventListener('fullscreenchange', onFullscreenChange);
   window.clearTimeout(saveTimer);
   window.clearTimeout(toastTimer);
+  window.clearTimeout(keyboardMoveTimer);
 });
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'large-text': largeText, 'theme-light': !isDark, 'theme-dark': isDark }">
+  <div class="app-shell" :class="{ 'large-text': largeText, 'theme-light': !isDark, 'theme-dark': isDark, presenting }">
     <!-- Cortina de fondo móvil para cerrar paneles laterales al hacer clic fuera -->
     <div
       v-if="showCatalog || showDetails"
@@ -611,11 +860,8 @@ onUnmounted(() => {
         <span class="brand-copy"><strong>Campo Sistémico</strong><small>Espacio de trabajo</small></span>
       </a>
       <div class="session-controls">
-        <label class="sr-only" for="session-picker">Sesión activa</label>
-        <select id="session-picker" :value="session.id" aria-label="Seleccionar sesión" @change="switchSession">
-          <option v-for="item in sessions" :key="item.id" :value="item.id">{{ item.name || 'Sesión sin título' }}</option>
-        </select>
-        <button class="icon-button" title="Crear nueva sesión" aria-label="Crear nueva sesión" @click="createNewSession"><UiIcon name="plus" /></button>
+        <SessionPicker :sessions="sessions" :current-id="session.id" @select="switchSession" />
+        <button class="icon-button" title="Crear nueva sesión" aria-label="Crear nueva sesión" @click="templatePickerMode = 'new'"><UiIcon name="plus" /></button>
         <button class="icon-button" title="Duplicar constelación (Movimiento / Imagen solución)" aria-label="Duplicar constelación" @click="duplicateSession"><UiIcon name="copy" /></button>
       </div>
       <div class="top-actions">
@@ -651,7 +897,7 @@ onUnmounted(() => {
         />
         <div class="privacy-note">
           <span><UiIcon name="shield" :size="20" /></span>
-          <div><p>Imágenes locales y personalizadas sin envío a servidores.</p><small>Sube archivos PNG o agrega imágenes en public/ para ampliar la biblioteca.</small></div>
+          <div><p>Imágenes locales, sin envío a servidores.</p><small>Para ampliar la biblioteca, agrega imágenes en public/sapiens o public/sprites-3x3.</small></div>
         </div>
       </aside>
 
@@ -667,8 +913,11 @@ onUnmounted(() => {
             <button class="tool-button" :disabled="historyIndex >= history.length - 1" title="Rehacer (Ctrl+Y)" aria-label="Rehacer" @click="redo"><UiIcon name="redo" /></button>
             <span class="toolbar-divider"></span>
             <button class="tool-button" :class="{ 'tool-active': connectMode }" :aria-pressed="connectMode" title="Conectar dos elementos" @click="toggleConnect"><UiIcon name="link" /> <span class="tool-label">Vínculo</span></button>
+            <button class="tool-button" :class="{ 'tool-active': multiSelectMode }" :aria-pressed="multiSelectMode" title="Selección múltiple (también con Shift o Ctrl + clic)" aria-label="Selección múltiple" @click="toggleMultiSelect"><UiIcon name="select" /></button>
             <button class="tool-button" :class="{ 'tool-active': snapToGrid }" :aria-pressed="snapToGrid" title="Ajustar posiciones a cuadrícula" @click="snapToGrid = !snapToGrid"><UiIcon name="grid" /></button>
             <button class="tool-button" title="Distribuir alrededor del centro" :disabled="!totalCount" @click="centerNodes"><UiIcon name="center" /></button>
+            <button class="tool-button" :class="{ 'tool-active': compareOpen }" title="Comparar con la imagen inicial" aria-label="Comparar con la imagen inicial" @click="compareOpen = true"><UiIcon name="columns" /> <span class="tool-label">Comparar</span></button>
+            <button class="tool-button" title="Modo presentación (pantalla completa)" aria-label="Modo presentación" @click="enterPresentation"><UiIcon name="present" /></button>
             <button class="tool-button" title="Exportar mapa a PNG" @click="exportPng"><UiIcon name="download" /> <span class="tool-label">PNG</span></button>
             <span class="toolbar-divider"></span>
             <button class="button button-primary report-button" title="Imprimir informe o guardar en PDF" @click="printReport"><UiIcon name="print" :size="16" /><span class="tool-label">Informe PDF</span></button>
@@ -677,20 +926,23 @@ onUnmounted(() => {
         </div>
 
         <div
+          ref="mainBoardHost"
           class="canvas-stage"
-          :class="{ 'connection-mode': connectMode }"
+          :class="{ 'connection-mode': connectMode, 'multi-select-mode': multiSelectMode }"
           @pointerdown="handleStagePointerDown"
         >
           <div class="canvas-meta"><span><b>{{ totalCount }}</b> elementos</span><span class="meta-dot"></span><span><b>{{ session.lines.length }}</b> vínculos</span></div>
           <div v-if="connectMode" class="mode-banner"><UiIcon name="link" :size="16" />{{ firstConnectionNode ? 'Selecciona el segundo elemento' : 'Selecciona el primer elemento' }} <button @click="toggleConnect">Cancelar</button></div>
+          <div v-else-if="multiSelectMode" class="mode-banner"><UiIcon name="select" :size="16" />Selección múltiple · {{ selectedNodeIds.length }} {{ selectedNodeIds.length === 1 ? 'figura' : 'figuras' }} <button @click="toggleMultiSelect">Terminar</button></div>
           <FieldBoard
             :nodes="session.nodes"
             :lines="session.lines"
-            :selected-node-id="selectedNodeId"
+            :selected-node-ids="selectedNodeIds"
             :selected-line-id="selectedLineId"
             :connect-mode="connectMode"
             :first-connection-node-id="firstConnectionNode"
             :snap-to-grid="snapToGrid"
+            :multi-select="multiSelectMode"
             :theme="theme"
             @activate="activateNode"
             @select-line="selectedLineId = $event; selectedNodeId = null; showDetails = true"
@@ -699,14 +951,22 @@ onUnmounted(() => {
             @drag-end="commitHistory"
             @edit-label="editNodeLabel"
           />
+          <button v-if="!totalCount && !presenting" type="button" class="button button-subtle template-cta" @click="templatePickerMode = 'current'">
+            <UiIcon name="layout" :size="16" />Empezar con una plantilla
+          </button>
+          <div v-if="presenting" class="presentation-bar">
+            <span class="presentation-title">{{ session.name }}</span>
+            <button type="button" class="tool-button" :disabled="historyIndex <= 0" title="Deshacer" aria-label="Deshacer" @click="undo"><UiIcon name="undo" /></button>
+            <button type="button" class="tool-button" title="Salir de la presentación (Esc)" aria-label="Salir de la presentación" @click="exitPresentation"><UiIcon name="exit" /> <span>Salir</span></button>
+          </div>
           <div class="canvas-legend"><span><i class="legend-core"></i>Núcleo</span><span><i class="legend-mid"></i>Medio</span><span><i class="legend-outer"></i>Exterior</span></div>
         </div>
-        <footer class="workspace-footer"><span>Uso de apoyo visual · No sustituye evaluación profesional</span><span><kbd>Ctrl</kbd> + <kbd>Z</kbd> Deshacer</span></footer>
+        <footer class="workspace-footer"><span>Uso de apoyo visual · No sustituye evaluación profesional</span><span class="shortcut-hints"><span><kbd>Shift</kbd> + clic Selección múltiple</span><span><kbd>Ctrl</kbd> + <kbd>D</kbd> Duplicar</span><span><kbd>Ctrl</kbd> + <kbd>Z</kbd> Deshacer</span></span></footer>
       </main>
 
       <aside class="details-panel" :class="{ 'mobile-open': showDetails }">
         <div class="panel-heading">
-          <div><span class="eyebrow">PROPIEDADES</span><h2>{{ selectedLine ? 'Vínculo' : selectedNode ? 'Elemento' : 'Sesión' }}</h2></div>
+          <div><span class="eyebrow">PROPIEDADES</span><h2>{{ selectedLine ? 'Vínculo' : selectedNode ? 'Elemento' : selectedNodeIds.length > 1 ? `${selectedNodeIds.length} figuras` : 'Sesión' }}</h2></div>
           <button class="icon-button mobile-close" aria-label="Cerrar detalles" @click="showDetails = false"><UiIcon name="close" /></button>
         </div>
 
@@ -727,7 +987,20 @@ onUnmounted(() => {
             <span v-else><img :class="{ 'sapiens-asset': selectedNode.icon.startsWith('sapiens:') }" :src="getTwemojiAssetPath(selectedNode.icon)" alt="" /></span>
             <div><strong>{{ selectedNode.name || 'Sin información asignada' }}</strong><small>{{ formatClockPosition(selectedNode.x, selectedNode.y) }}</small></div>
           </div>
-          <label class="field-label">Información o rol<input v-model="selectedNode.name" maxlength="80" placeholder="Ej. Papá, Mamá, El síntoma, Miedo, Consultante…" @change="commitHistory" /></label>
+          <label class="field-label">Información o rol<input ref="nodeNameInput" v-model="selectedNode.name" maxlength="80" placeholder="Ej. Papá, Mamá, El síntoma, Miedo, Consultante…" @change="commitHistory" /></label>
+          <div class="field-label">
+            <span>Estado en el campo</span>
+            <div class="status-options" role="group" aria-label="Estado de la figura">
+              <button
+                v-for="option in figureStatusOptions"
+                :key="option.value"
+                type="button"
+                :class="{ active: (selectedNode.status ?? 'present') === option.value }"
+                :aria-pressed="(selectedNode.status ?? 'present') === option.value"
+                @click="setStatus([selectedNode], option.value)"
+              >{{ option.label }}</button>
+            </div>
+          </div>
           <div v-if="selectedNode.sprite" class="field-label direction-control sprite-direction-control">
             <span>Dirección de mirada <output>{{ spriteDirections[selectedNode.sprite.direction]?.label }}</output></span>
             <div class="sprite-direction-options" role="group" aria-label="Dirección de mirada">
@@ -779,10 +1052,51 @@ onUnmounted(() => {
           <label class="field-label">Tamaño <output>{{ selectedNode.scale.toFixed(1) }}×</output><input v-model.number="selectedNode.scale" type="range" min="1.0" max="2.8" step="0.1" @change="commitHistory" /></label>
           <label class="field-label">
             <span>Frase sanadora / Hipótesis</span>
-            <input v-model="selectedNode.phrase" placeholder="Ej. «Te veo», «Tomo la vida de ti»…" maxlength="120" @change="commitHistory" />
+            <input v-model="selectedNode.phrase" placeholder="Ej. «Te veo», «Tomo la vida de ti»…" maxlength="200" @change="commitHistory" />
+          </label>
+          <label class="field-label">
+            <span>Lo que expresa o siente</span>
+            <textarea
+              v-model="selectedNode.notes"
+              rows="4"
+              :maxlength="NODE_NOTES_LIMIT"
+              placeholder="Sensaciones, movimientos o frases del representante…"
+              @change="commitHistory"
+            ></textarea>
+            <small class="character-count">{{ selectedNode.notes?.length ?? 0 }} / {{ NODE_NOTES_LIMIT }}</small>
           </label>
           <div class="coordinates">Posición <span>{{ formatClockPosition(selectedNode.x, selectedNode.y) }} ({{ selectedNode.x }}, {{ selectedNode.y }})</span></div>
-          <button class="button button-danger full-width" @click="deleteSelected"><UiIcon name="trash" :size="16" />Eliminar elemento</button>
+          <div class="button-row">
+            <button class="button button-subtle" title="Duplicar figura (Ctrl+D)" @click="duplicateSelected"><UiIcon name="copy" :size="16" />Duplicar</button>
+            <button class="button button-danger" @click="deleteSelected"><UiIcon name="trash" :size="16" />Eliminar</button>
+          </div>
+        </template>
+
+        <!-- Varias figuras seleccionadas -->
+        <template v-else-if="selectedNodeIds.length > 1">
+          <div class="multi-summary">
+            <p><strong>{{ selectedNodeIds.length }} figuras seleccionadas.</strong> Arrástralas o usa las flechas del teclado para moverlas juntas.</p>
+            <ul>
+              <li v-for="node in selectedNodes" :key="node.id">{{ node.name || 'Sin información' }}<small v-if="node.status"> · {{ statusLabel(node) }}</small></li>
+            </ul>
+          </div>
+          <div class="field-label">
+            <span>Estado para todas</span>
+            <div class="status-options" role="group" aria-label="Estado de las figuras seleccionadas">
+              <button
+                v-for="option in figureStatusOptions"
+                :key="option.value"
+                type="button"
+                :class="{ active: selectedNodes.every((node) => (node.status ?? 'present') === option.value) }"
+                @click="setStatus(selectedNodes, option.value)"
+              >{{ option.label }}</button>
+            </div>
+          </div>
+          <div class="button-row">
+            <button class="button button-subtle" title="Duplicar selección (Ctrl+D)" @click="duplicateSelected"><UiIcon name="copy" :size="16" />Duplicar</button>
+            <button class="button button-danger" @click="deleteSelected"><UiIcon name="trash" :size="16" />Eliminar</button>
+          </div>
+          <button class="secondary-row" @click="selectedNodeIds = []">Quitar selección</button>
         </template>
 
         <!-- Propiedades del vínculo seleccionado -->
@@ -806,7 +1120,7 @@ onUnmounted(() => {
           <label class="field-label">Tipo de vínculo<input v-model="selectedLine.label" maxlength="60" placeholder="Ej. apoyo, tensión…" @change="commitHistory" /></label>
           <label class="field-label">
             <span>Frase sanadora de vínculo</span>
-            <input v-model="selectedLine.phrase" placeholder="Ej. «Te honro y te dejo ir en paz»…" maxlength="120" @change="commitHistory" />
+            <input v-model="selectedLine.phrase" placeholder="Ej. «Te honro y te dejo ir en paz»…" maxlength="200" @change="commitHistory" />
           </label>
           <label class="field-label">Estilo de línea
             <select v-model="selectedLine.kind" @change="commitHistory">
@@ -863,6 +1177,36 @@ onUnmounted(() => {
 
     <div v-if="toastMessage" class="toast" role="status">{{ toastMessage }}</div>
 
+    <div v-if="updateAvailable" class="update-banner" role="alert">
+      <UiIcon name="refresh" :size="18" />
+      <span>Hay una versión nueva de la app.</span>
+      <button type="button" class="button button-primary" @click="reloadForUpdate">Recargar</button>
+      <button type="button" class="button button-subtle" @click="dismissUpdate">Más tarde</button>
+    </div>
+
+    <TemplatePicker
+      v-if="templatePickerMode"
+      :templates="sessionTemplates"
+      :mode="templatePickerMode"
+      @choose="chooseTemplate"
+      @close="templatePickerMode = null"
+    />
+
+    <CompareView
+      v-if="compareOpen"
+      :current="session"
+      :source="compareSession"
+      :sessions="sessions"
+      :theme="theme"
+      @change-source="setCompareSource"
+      @close="compareOpen = false"
+    />
+
+    <!-- Tablero fuera de pantalla para exportar la imagen inicial en el informe -->
+    <div v-if="exportCompareBoard && compareSession" ref="exportStage" class="export-stage" aria-hidden="true">
+      <FieldBoard :nodes="compareSession.nodes" :lines="compareSession.lines" :theme="theme" readonly />
+    </div>
+
     <!-- Sección de informe impreso / PDF -->
     <section v-if="reportVisible" class="print-report" aria-label="Informe de sesión">
       <header class="report-header">
@@ -872,7 +1216,7 @@ onUnmounted(() => {
         </div>
         <div class="report-metadata">
           <strong>{{ session.name }}</strong>
-          <span>Fecha: {{ new Date().toLocaleDateString('es') }}</span>
+          <span>Fecha de la sesión: {{ new Date(session.createdAt).toLocaleDateString('es') }}</span>
           <span>Facilitador/a: {{ session.facilitator || 'No especificado' }}</span>
           <span>Cliente: {{ session.client || 'No especificado' }}</span>
         </div>
@@ -897,7 +1241,20 @@ onUnmounted(() => {
           <dd>{{ session.closing || 'Sin acuerdos de cierre registrados.' }}</dd>
         </dl>
       </section>
-      <section class="report-section">
+      <section v-if="reportCompareImage && compareSession" class="report-section report-compare">
+        <h2>Imagen inicial y estado actual</h2>
+        <div class="report-compare-grid">
+          <figure>
+            <img :src="reportCompareImage" alt="Imagen inicial del campo" />
+            <figcaption><strong>Imagen inicial</strong> · {{ compareSession.name }}</figcaption>
+          </figure>
+          <figure>
+            <img :src="reportImage" alt="Estado actual del campo" />
+            <figcaption><strong>Estado actual</strong> · {{ session.name }}</figcaption>
+          </figure>
+        </div>
+      </section>
+      <section v-else class="report-section">
         <h2>Mapa del campo</h2>
         <img :src="reportImage" alt="Vista del reloj sistémico con elementos y vínculos" />
       </section>
@@ -910,6 +1267,7 @@ onUnmounted(() => {
               <th>Ubicación y hora</th>
               <th>Dirección</th>
               <th>Escala</th>
+              <th v-if="session.nodes.some(n => n.status)">Estado</th>
               <th v-if="session.nodes.some(n => n.phrase)">Frase sanadora / Hipótesis</th>
             </tr>
           </thead>
@@ -935,11 +1293,23 @@ onUnmounted(() => {
               <td>{{ formatClockPosition(node.x, node.y) }}</td>
               <td>{{ node.sprite ? spriteDirections[node.sprite.direction]?.label : getOrientationLabel(node.rotation) }}</td>
               <td>{{ node.scale.toFixed(1) }}×</td>
+              <td v-if="session.nodes.some(n => n.status)">{{ statusLabel(node) }}</td>
               <td v-if="session.nodes.some(n => n.phrase)">{{ node.phrase || '—' }}</td>
             </tr>
           </tbody>
         </table>
         <p v-if="!session.nodes.length" class="report-empty">No se agregaron elementos a esta sesión.</p>
+      </section>
+      <section v-if="session.nodes.some(n => n.notes)" class="report-section">
+        <h2>Lo que expresan los representantes</h2>
+        <dl class="report-figure-notes">
+          <template v-for="node in session.nodes" :key="node.id">
+            <template v-if="node.notes">
+              <dt>{{ node.name || 'Figura sin nombre' }}</dt>
+              <dd>{{ node.notes }}</dd>
+            </template>
+          </template>
+        </dl>
       </section>
       <section class="report-section">
         <h2>Vínculos</h2>

@@ -1,8 +1,8 @@
 import { defineConfig, type Plugin } from 'vite';
 import vue from '@vitejs/plugin-vue';
-import { readdir, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const publicDirectory = fileURLToPath(new URL('./public/', import.meta.url));
 const extensions = new Set(['svg', 'png', 'jpg', 'jpeg', 'webp', 'gif']);
@@ -44,8 +44,25 @@ function autoSyncSpritesPlugin(): Plugin {
   };
 }
 
+/** Pone un identificador único de compilación en dist/sw.js para que cada publicación se detecte como versión nueva. */
+function stampServiceWorkerPlugin(): Plugin {
+  let serviceWorkerPath = '';
+  return {
+    name: 'stamp-service-worker',
+    apply: 'build',
+    configResolved(config) {
+      serviceWorkerPath = resolve(config.root, config.build.outDir, 'sw.js');
+    },
+    async closeBundle() {
+      const source = await readFile(serviceWorkerPath, 'utf8');
+      const buildId = `${new Date().toISOString().slice(0, 10)}-${Date.now().toString(36)}`;
+      await writeFile(serviceWorkerPath, source.replaceAll('__BUILD_ID__', buildId), 'utf8');
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [vue(), autoSyncSpritesPlugin()],
+  plugins: [vue(), autoSyncSpritesPlugin(), stampServiceWorkerPlugin()],
   base: './',
   build: {
     target: 'es2022',

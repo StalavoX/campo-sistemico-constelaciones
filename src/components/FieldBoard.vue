@@ -1,29 +1,52 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, useId } from 'vue';
 import type { FieldLine, FieldNode } from '../types';
-import { getTwemojiAssetPath } from '../utils';
+import { figureStatusOptions } from '../types';
+import { clampToField, getTwemojiAssetPath } from '../utils';
 
 const props = withDefaults(defineProps<{
   nodes: FieldNode[];
   lines: FieldLine[];
-  selectedNodeId: string | null;
-  selectedLineId: string | null;
-  connectMode: boolean;
+  selectedNodeIds?: string[];
+  selectedLineId?: string | null;
+  connectMode?: boolean;
   firstConnectionNodeId?: string | null;
-  snapToGrid: boolean;
+  snapToGrid?: boolean;
   theme?: 'dark' | 'light';
+  /** Cada toque suma o quita figuras de la selección (útil en pantallas táctiles). */
+  multiSelect?: boolean;
+  /** Solo lectura: permite zoom y desplazamiento, pero no editar. */
+  readonly?: boolean;
 }>(), {
+  selectedNodeIds: () => [],
+  selectedLineId: null,
+  connectMode: false,
+  firstConnectionNodeId: null,
+  snapToGrid: false,
   theme: 'dark',
+  multiSelect: false,
+  readonly: false,
 });
 
 const emit = defineEmits<{
-  activate: [id: string];
+  activate: [id: string, additive: boolean];
   selectLine: [id: string];
   deleteLine: [id: string];
   move: [id: string, x: number, y: number];
   dragEnd: [];
   editLabel: [id: string];
 }>();
+
+// Identificadores únicos por instancia: puede haber varios tableros en pantalla (comparación).
+const uid = useId();
+const ids = {
+  glow: `${uid}-board-glow`,
+  nodeGlow: `${uid}-node-glow`,
+  arrowEnd: `${uid}-arrow-end`,
+  arrowStart: `${uid}-arrow-start`,
+  gaze: `${uid}-gaze-arrow`,
+  gray: `${uid}-grayscale`,
+};
 
 const TICKS = Array.from({ length: 60 }, (_, index) => {
   const angle = (index / 60) * Math.PI * 2 - Math.PI / 2;
@@ -57,19 +80,65 @@ const SPRITE_GAZE_VECTORS = [
 ];
 
 const svgElement = ref<SVGSVGElement | null>(null);
-const draggingId = ref<string | null>(null);
-const dragOffset = ref({ x: 0, y: 0 });
-const dragStart = ref({ x: 0, y: 0 });
-const hasDragged = ref(false);
+const selectedSet = computed(() => new Set(props.selectedNodeIds));
+const isSelected = (id: string) => selectedSet.value.has(id);
+const showsLabelPlaceholder = (id: string) => !props.readonly && props.selectedNodeIds.length === 1 && isSelected(id);
 
-// Zoom interactivo centrado en el medio (el reloj se mantiene fijo en el centro)
+// ---- Vista: zoom y desplazamiento -------------------------------------------
+// La vista se describe por su centro y el nivel de zoom; el viewBox se deriva.
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 4;
 const zoom = ref(1);
+const center = ref({ x: 500, y: 500 });
 const viewBoxSize = computed(() => 1000 / zoom.value);
-const viewBoxOffset = computed(() => (1000 - viewBoxSize.value) / 2);
-const currentViewBox = computed(() => `${viewBoxOffset.value} ${viewBoxOffset.value} ${viewBoxSize.value} ${viewBoxSize.value}`);
+const viewBoxOrigin = computed(() => ({
+  x: center.value.x - viewBoxSize.value / 2,
+  y: center.value.y - viewBoxSize.value / 2,
+}));
+const currentViewBox = computed(() => `${viewBoxOrigin.value.x} ${viewBoxOrigin.value.y} ${viewBoxSize.value} ${viewBoxSize.value}`);
+const canPan = computed(() => zoom.value > 1.001);
 
-function setZoom(val: number) {
-  zoom.value = Math.min(3.0, Math.max(0.6, Math.round(val * 100) / 100));
+function clampZoom(value: number) {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 100) / 100));
+}
+
+function clampCenter(x: number, y: number) {
+  const half = viewBoxSize.value / 2;
+  if (half >= 500) return { x: 500, y: 500 };
+  return {
+    x: Math.min(1000 - half, Math.max(half, x)),
+    y: Math.min(1000 - half, Math.max(half, y)),
+  };
+}
+
+function setOrigin(x: number, y: number) {
+  const half = viewBoxSize.value / 2;
+  center.value = clampCenter(x + half, y + half);
+}
+
+/** Convierte coordenadas de pantalla a coordenadas del tablero según la vista actual. */
+function clientToBoard(clientX: number, clientY: number) {
+  const rect = svgElement.value?.getBoundingClientRect();
+  if (!rect || !rect.width) return { x: 500, y: 500 };
+  return {
+    x: viewBoxOrigin.value.x + ((clientX - rect.left) / rect.width) * viewBoxSize.value,
+    y: viewBoxOrigin.value.y + ((clientY - rect.top) / rect.height) * viewBoxSize.value,
+  };
+}
+
+/** Ajusta la vista para que el punto `anchor` del tablero quede bajo el punto de pantalla indicado. */
+function placeAnchor(anchor: { x: number; y: number }, clientX: number, clientY: number) {
+  const rect = svgElement.value?.getBoundingClientRect();
+  if (!rect || !rect.width) return;
+  setOrigin(
+    anchor.x - ((clientX - rect.left) / rect.width) * viewBoxSize.value,
+    anchor.y - ((clientY - rect.top) / rect.height) * viewBoxSize.value,
+  );
+}
+
+function setZoom(value: number) {
+  zoom.value = clampZoom(value);
+  center.value = clampCenter(center.value.x, center.value.y);
 }
 
 function zoomIn() {
@@ -82,97 +151,262 @@ function zoomOut() {
 
 function resetZoom() {
   zoom.value = 1;
+  center.value = { x: 500, y: 500 };
 }
 
 function onWheel(event: WheelEvent) {
   event.preventDefault();
-  const factor = event.deltaY < 0 ? 1.12 : 0.89;
-  setZoom(zoom.value * factor);
+  const anchor = clientToBoard(event.clientX, event.clientY);
+  zoom.value = clampZoom(zoom.value * (event.deltaY < 0 ? 1.12 : 0.89));
+  placeAnchor(anchor, event.clientX, event.clientY);
 }
 
-function clampToBoard(rawX: number, rawY: number): { x: number; y: number } {
-  let x = Math.min(960, Math.max(40, rawX));
-  let y = Math.min(960, Math.max(40, rawY));
-  const dx = x - 500;
-  const dy = y - 500;
-  const distance = Math.hypot(dx, dy);
-  if (distance > 466) {
-    x = Math.round(500 + (dx / distance) * 466);
-    y = Math.round(500 + (dy / distance) * 466);
-  }
-  return { x, y };
+// ---- Punteros: arrastre de figuras, desplazamiento y pellizco ----------------
+const DRAG_THRESHOLD = 6;
+const pointers = new Map<number, { x: number; y: number }>();
+
+interface DragState {
+  pointerId: number;
+  anchorId: string;
+  startClient: { x: number; y: number };
+  startPoint: { x: number; y: number };
+  origins: Map<string, { x: number; y: number }>;
+  moved: boolean;
+  /** Al soltar sin mover, dejar seleccionada solo la figura tocada. */
+  selectOnRelease: boolean;
 }
 
-function getSvgPoint(clientX: number, clientY: number): { x: number; y: number } {
-  if (!svgElement.value) return { x: 500, y: 500 };
-  const ctm = svgElement.value.getScreenCTM();
-  if (!ctm) return { x: 500, y: 500 };
-  const pt = svgElement.value.createSVGPoint();
-  pt.x = clientX;
-  pt.y = clientY;
-  const transformed = pt.matrixTransform(ctm.inverse());
-  return { x: transformed.x, y: transformed.y };
+interface PanState {
+  pointerId: number;
+  startClient: { x: number; y: number };
+  startOrigin: { x: number; y: number };
+  moved: boolean;
 }
 
-function getPoint(event: PointerEvent) {
-  const pt = getSvgPoint(event.clientX, event.clientY);
-  let x = Math.round(pt.x);
-  let y = Math.round(pt.y);
-  if (props.snapToGrid) {
-    x = Math.round(x / 20) * 20;
-    y = Math.round(y / 20) * 20;
-  }
-  return clampToBoard(x, y);
+interface PinchState {
+  startDistance: number;
+  startZoom: number;
+  anchor: { x: number; y: number };
 }
 
-function startNode(event: PointerEvent, node: FieldNode) {
-  event.preventDefault();
-  event.stopPropagation();
-  if (props.connectMode) {
-    emit('activate', node.id);
-    return;
-  }
-  emit('activate', node.id);
-  const point = getPoint(event);
-  dragOffset.value = { x: point.x - node.x, y: point.y - node.y };
-  dragStart.value = { x: event.clientX, y: event.clientY };
-  hasDragged.value = false;
-  draggingId.value = node.id;
+const drag = ref<DragState | null>(null);
+let pan: PanState | null = null;
+let pinch: PinchState | null = null;
+const draggingIds = computed(() => (drag.value?.moved ? new Set(drag.value.origins.keys()) : new Set<string>()));
+
+function trackPointer(event: PointerEvent) {
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
   try {
     svgElement.value?.setPointerCapture(event.pointerId);
   } catch {
-    // Algunos navegadores pueden ignorar capturas si el puntero se liberó
+    // Algunos navegadores ignoran la captura si el puntero ya se liberó
   }
 }
 
-function moveNode(event: PointerEvent) {
-  if (!draggingId.value) return;
-  if (!hasDragged.value && Math.hypot(event.clientX - dragStart.value.x, event.clientY - dragStart.value.y) < 12) return;
-  hasDragged.value = true;
-  const point = getPoint(event);
-  const rawTargetX = point.x - dragOffset.value.x;
-  const rawTargetY = point.y - dragOffset.value.y;
-  const clamped = clampToBoard(rawTargetX, rawTargetY);
-  emit('move', draggingId.value, clamped.x, clamped.y);
+function pointerPair() {
+  const [first, second] = [...pointers.values()];
+  if (!first || !second) return null;
+  return {
+    distance: Math.hypot(second.x - first.x, second.y - first.y) || 1,
+    mid: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 },
+  };
 }
 
-function backgroundClick(event: PointerEvent) {
+function beginPinch() {
+  // Un segundo dedo cancela el arrastre en curso y pasa a zoom con dos dedos.
+  if (drag.value?.moved) emit('dragEnd');
+  drag.value = null;
+  pan = null;
+  const pair = pointerPair();
+  if (!pair) return;
+  pinch = { startDistance: pair.distance, startZoom: zoom.value, anchor: clientToBoard(pair.mid.x, pair.mid.y) };
+}
+
+function updatePinch() {
+  const pair = pointerPair();
+  if (!pinch || !pair) return;
+  zoom.value = clampZoom(pinch.startZoom * (pair.distance / pinch.startDistance));
+  placeAnchor(pinch.anchor, pair.mid.x, pair.mid.y);
+}
+
+function getBoardPoint(event: PointerEvent) {
+  if (!svgElement.value) return { x: 500, y: 500 };
+  const ctm = svgElement.value.getScreenCTM();
+  if (!ctm) return clientToBoard(event.clientX, event.clientY);
+  const point = svgElement.value.createSVGPoint();
+  point.x = event.clientX;
+  point.y = event.clientY;
+  const transformed = point.matrixTransform(ctm.inverse());
+  return { x: transformed.x, y: transformed.y };
+}
+
+function isAdditive(event: PointerEvent | KeyboardEvent) {
+  return props.multiSelect || event.shiftKey || event.ctrlKey || event.metaKey;
+}
+
+function startNode(event: PointerEvent, node: FieldNode) {
+  if (props.readonly) return;
+  event.preventDefault();
+  event.stopPropagation();
+  trackPointer(event);
+  if (pointers.size >= 2) {
+    beginPinch();
+    return;
+  }
+  if (props.connectMode) {
+    emit('activate', node.id, false);
+    return;
+  }
+
+  let group: string[];
+  let selectOnRelease = false;
+  if (isAdditive(event)) {
+    const wasSelected = isSelected(node.id);
+    emit('activate', node.id, true);
+    if (wasSelected) return; // se quitó de la selección: no se arrastra
+    group = [...props.selectedNodeIds, node.id];
+  } else if (isSelected(node.id) && props.selectedNodeIds.length > 1) {
+    group = [...props.selectedNodeIds];
+    selectOnRelease = true;
+  } else {
+    emit('activate', node.id, false);
+    group = [node.id];
+  }
+
+  const origins = new Map<string, { x: number; y: number }>();
+  for (const id of group) {
+    const item = props.nodes.find((candidate) => candidate.id === id);
+    if (item) origins.set(id, { x: item.x, y: item.y });
+  }
+  drag.value = {
+    pointerId: event.pointerId,
+    anchorId: node.id,
+    startClient: { x: event.clientX, y: event.clientY },
+    startPoint: getBoardPoint(event),
+    origins,
+    moved: false,
+    selectOnRelease,
+  };
+}
+
+function onBoardPointerDown(event: PointerEvent) {
   const target = event.target as Element | null;
-  if (target?.closest('[data-node-id], [data-line-id], button, .board-zoom-controls')) return;
-  if (!props.connectMode) emit('activate', '');
+  if (target?.closest('[data-node-id], [data-line-id], .relation-badge, .relation-delete-btn, .field-relation line, button')) return;
+  trackPointer(event);
+  if (pointers.size >= 2) {
+    beginPinch();
+    return;
+  }
+  pan = {
+    pointerId: event.pointerId,
+    startClient: { x: event.clientX, y: event.clientY },
+    startOrigin: { ...viewBoxOrigin.value },
+    moved: false,
+  };
 }
 
-function finishDrag(event?: PointerEvent) {
-  if (event && svgElement.value?.hasPointerCapture(event.pointerId)) {
+function onPointerMove(event: PointerEvent) {
+  if (pointers.has(event.pointerId)) pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+  if (pinch && pointers.size >= 2) {
+    updatePinch();
+    return;
+  }
+
+  const current = drag.value;
+  if (current && event.pointerId === current.pointerId) {
+    if (!current.moved && Math.hypot(event.clientX - current.startClient.x, event.clientY - current.startClient.y) < DRAG_THRESHOLD) return;
+    current.moved = true;
+    const anchorOrigin = current.origins.get(current.anchorId);
+    if (!anchorOrigin) return;
+    const point = getBoardPoint(event);
+    let targetX = anchorOrigin.x + point.x - current.startPoint.x;
+    let targetY = anchorOrigin.y + point.y - current.startPoint.y;
+    if (props.snapToGrid) {
+      targetX = Math.round(targetX / 20) * 20;
+      targetY = Math.round(targetY / 20) * 20;
+    }
+    const dx = targetX - anchorOrigin.x;
+    const dy = targetY - anchorOrigin.y;
+    for (const [id, origin] of current.origins) {
+      const next = clampToField(origin.x + dx, origin.y + dy);
+      emit('move', id, next.x, next.y);
+    }
+    return;
+  }
+
+  if (pan && event.pointerId === pan.pointerId) {
+    const dxPx = event.clientX - pan.startClient.x;
+    const dyPx = event.clientY - pan.startClient.y;
+    if (!pan.moved && Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD) return;
+    pan.moved = true;
+    if (!canPan.value) return;
+    const rect = svgElement.value?.getBoundingClientRect();
+    if (!rect?.width) return;
+    const unitsPerPixel = viewBoxSize.value / rect.width;
+    setOrigin(pan.startOrigin.x - dxPx * unitsPerPixel, pan.startOrigin.y - dyPx * unitsPerPixel);
+  }
+}
+
+function onPointerUp(event: PointerEvent) {
+  pointers.delete(event.pointerId);
+  if (svgElement.value?.hasPointerCapture(event.pointerId)) {
     try {
       svgElement.value.releasePointerCapture(event.pointerId);
     } catch {
       // noop
     }
   }
-  if (draggingId.value && hasDragged.value) emit('dragEnd');
-  draggingId.value = null;
-  hasDragged.value = false;
+
+  if (pinch) {
+    if (pointers.size < 2) pinch = null;
+    return;
+  }
+
+  const current = drag.value;
+  if (current && event.pointerId === current.pointerId) {
+    if (current.moved) emit('dragEnd');
+    else if (current.selectOnRelease && event.type === 'pointerup') emit('activate', current.anchorId, false);
+    drag.value = null;
+  }
+
+  if (pan && event.pointerId === pan.pointerId) {
+    const wasClick = !pan.moved && event.type === 'pointerup';
+    pan = null;
+    if (wasClick && !props.readonly && !props.connectMode) emit('activate', '', false);
+  }
+}
+
+function selectLine(id: string) {
+  if (!props.readonly) emit('selectLine', id);
+}
+
+function editLabel(id: string) {
+  if (!props.readonly) emit('editLabel', id);
+}
+
+function onNodeKey(event: KeyboardEvent, node: FieldNode) {
+  if (!props.readonly) emit('activate', node.id, isAdditive(event));
+}
+
+function statusOf(node: FieldNode) {
+  return node.status && node.status !== 'present'
+    ? figureStatusOptions.find((option) => option.value === node.status) ?? null
+    : null;
+}
+
+function contentOpacity(node: FieldNode) {
+  if (node.status === 'outside') return 0.38;
+  if (node.status === 'excluded') return 0.5;
+  return undefined;
+}
+
+function contentFilter(node: FieldNode) {
+  return node.status === 'excluded' || node.status === 'deceased' ? `url(#${ids.gray})` : undefined;
+}
+
+function badgeWidth(label: string) {
+  return Math.max(64, label.length * 7.4 + 22);
 }
 
 function figureTransform(node: FieldNode): string | undefined {
@@ -244,33 +478,33 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
 </script>
 
 <template>
-  <div class="board-wrap" :class="{ 'is-connecting': connectMode }" @pointerdown="backgroundClick">
+  <div class="board-wrap" :class="{ 'is-connecting': connectMode, 'is-readonly': readonly, 'can-pan': canPan }">
     <svg
       ref="svgElement"
       class="field-board"
       :viewBox="currentViewBox"
       role="application"
-      aria-label="Reloj sistémico interactivo. Arrastra los elementos para cambiar su posición."
+      :aria-label="readonly ? 'Reloj sistémico (solo lectura).' : 'Reloj sistémico interactivo. Arrastra los elementos para cambiar su posición; arrastra el fondo para desplazarte cuando hay zoom.'"
       @wheel="onWheel"
-      @pointermove="moveNode"
-      @pointerup="finishDrag"
-      @pointercancel="finishDrag"
-      @pointerdown="backgroundClick"
+      @pointerdown="onBoardPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="onPointerUp"
+      @pointercancel="onPointerUp"
     >
       <defs>
-        <radialGradient id="board-glow" cx="50%" cy="45%" r="65%">
+        <radialGradient :id="ids.glow" cx="50%" cy="45%" r="65%">
           <stop offset="0%" :stop-color="theme === 'light' ? '#ffffff' : '#253457'" />
           <stop offset="68%" :stop-color="theme === 'light' ? '#f8fafc' : '#121d32'" />
           <stop offset="100%" :stop-color="theme === 'light' ? '#e2e8f0' : '#0b1220'" />
         </radialGradient>
-        <filter id="node-glow" x="-80%" y="-80%" width="260%" height="260%">
+        <filter :id="ids.nodeGlow" x="-80%" y="-80%" width="260%" height="260%">
           <feGaussianBlur stdDeviation="7" result="blur" />
           <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
         </filter>
 
         <!-- Marcadores para flechas direccionales en vínculos -->
         <marker
-          id="relation-arrow-end"
+          :id="ids.arrowEnd"
           viewBox="0 0 10 10"
           refX="6"
           refY="5"
@@ -281,7 +515,7 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
           <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="context-stroke" />
         </marker>
         <marker
-          id="relation-arrow-start"
+          :id="ids.arrowStart"
           viewBox="0 0 10 10"
           refX="2"
           refY="5"
@@ -291,9 +525,12 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
         >
           <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="context-stroke" />
         </marker>
-        <marker id="sprite-gaze-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <marker :id="ids.gaze" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
           <path d="M 0 1 L 9 5 L 0 9 z" fill="#f59e0b" />
         </marker>
+        <filter :id="ids.gray" color-interpolation-filters="sRGB">
+          <feColorMatrix type="saturate" values="0" />
+        </filter>
       </defs>
 
       <!-- Fondo interactivo completo del lienzo para capturar clics en cualquier punto fuera de figuras -->
@@ -301,7 +538,7 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
 
       <!-- Fondo y anillos del reloj sistémico fijo en el centro -->
       <circle cx="500" cy="500" r="486" :fill="theme === 'light' ? '#cbd5e1' : '#0b1220'" :stroke="theme === 'light' ? '#94a3b8' : '#64748b'" stroke-opacity=".45" stroke-width="2" />
-      <circle cx="500" cy="500" r="475" fill="url(#board-glow)" :stroke="theme === 'light' ? '#6366f1' : '#a5b4fc'" :stroke-opacity="theme === 'light' ? '.45' : '.32'" stroke-width="2" />
+      <circle cx="500" cy="500" r="475" :fill="`url(#${ids.glow})`" :stroke="theme === 'light' ? '#6366f1' : '#a5b4fc'" :stroke-opacity="theme === 'light' ? '.45' : '.32'" stroke-width="2" />
       <circle cx="500" cy="500" r="444" fill="none" stroke="#94a3b8" :stroke-opacity="theme === 'light' ? '.35' : '.13'" />
 
       <!-- Marcas de minutos/grados del reloj -->
@@ -331,8 +568,8 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
       <g class="clock-cardinals" aria-hidden="true">
         <text x="500" y="138" class="clock-cardinal-label" text-anchor="middle">Arriba</text>
         <text x="500" y="876" class="clock-cardinal-label" text-anchor="middle">Abajo</text>
-        <text x="145" y="505" class="clock-cardinal-label" text-anchor="middle">Izquierda</text>
-        <text x="855" y="505" class="clock-cardinal-label" text-anchor="middle">Derecha</text>
+        <text x="185" y="505" class="clock-cardinal-label" text-anchor="middle">Izquierda</text>
+        <text x="815" y="505" class="clock-cardinal-label" text-anchor="middle">Derecha</text>
       </g>
 
       <!-- Vínculos / Relaciones entre figuras -->
@@ -348,7 +585,7 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
             stroke="transparent"
             stroke-width="26"
             stroke-linecap="round"
-            @click.stop="emit('selectLine', line.id)"
+            @click.stop="selectLine(line.id)"
           />
           <!-- Línea visible de la relación -->
           <line
@@ -359,17 +596,17 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
             :stroke="line.color"
             :stroke-width="selectedLineId === line.id ? 4.5 : 3"
             :stroke-dasharray="line.kind === 'dashed' ? '8 6' : line.kind === 'dotted' ? '3 5' : undefined"
-            :marker-end="getLineEndpoints(line)!.hasForwardArrow ? 'url(#relation-arrow-end)' : undefined"
-            :marker-start="getLineEndpoints(line)!.hasBackwardArrow ? 'url(#relation-arrow-start)' : undefined"
+            :marker-end="getLineEndpoints(line)!.hasForwardArrow ? `url(#${ids.arrowEnd})` : undefined"
+            :marker-start="getLineEndpoints(line)!.hasBackwardArrow ? `url(#${ids.arrowStart})` : undefined"
             stroke-linecap="round"
-            @click.stop="emit('selectLine', line.id)"
+            @click.stop="selectLine(line.id)"
           />
           <!-- Etiqueta o nombre del vínculo con su frase -->
           <g
             v-if="getLineMidpoint(line) && (line.label || line.phrase)"
             class="relation-badge"
             :transform="`translate(${getLineMidpoint(line)!.x} ${getLineMidpoint(line)!.y})`"
-            @click.stop="emit('selectLine', line.id)"
+            @click.stop="selectLine(line.id)"
           >
             <rect
               :x="-Math.max(50, Math.min(100, Math.max(line.label.length, (line.phrase || '').length) * 4.6))"
@@ -386,9 +623,9 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
           </g>
           <!-- Botón de eliminación rápida cuando el vínculo está seleccionado -->
           <g
-            v-if="selectedLineId === line.id && getLineMidpoint(line)"
+            v-if="!readonly && selectedLineId === line.id && getLineMidpoint(line)"
             class="relation-delete-btn"
-            :transform="`translate(${getLineMidpoint(line)!.x + 44} ${getLineMidpoint(line)!.y - 20})`"
+            :transform="`translate(${getLineMidpoint(line)!.x + Math.max(50, Math.min(100, Math.max(line.label.length, (line.phrase || '').length) * 4.6))} ${getLineMidpoint(line)!.y - (line.phrase ? 20 : 13)})`"
             role="button"
             aria-label="Eliminar vínculo"
             @click.stop="emit('deleteLine', line.id)"
@@ -405,18 +642,19 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
         :key="node.id"
         class="field-node"
         :class="{
-          'node-selected': selectedNodeId === node.id,
-          'node-dragging': draggingId === node.id,
+          'node-selected': isSelected(node.id),
+          'node-dragging': draggingIds.has(node.id),
           'node-connect-source': connectMode && firstConnectionNodeId === node.id
         }"
         :transform="`translate(${node.x} ${node.y})`"
         :data-node-id="node.id"
-        tabindex="0"
+        :tabindex="readonly ? -1 : 0"
         role="button"
-        :aria-label="`${node.name || 'Figura'}, posicionada en el tablero`"
+        :aria-label="`${node.name || 'Figura'}${statusOf(node) ? ` (${statusOf(node)!.label})` : ''}, posicionada en el tablero`"
+        :aria-pressed="isSelected(node.id)"
         @pointerdown="startNode($event, node)"
-        @keydown.enter.prevent="emit('activate', node.id)"
-        @keydown.space.prevent="emit('activate', node.id)"
+        @keydown.enter.prevent="onNodeKey($event, node)"
+        @keydown.space.prevent="onNodeKey($event, node)"
       >
         <!-- Flecha indicadora de orientación de la mirada -->
         <path
@@ -434,7 +672,7 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
           stroke="#f59e0b"
           stroke-width="3"
           stroke-dasharray="5 4"
-          marker-end="url(#sprite-gaze-arrow)"
+          :marker-end="`url(#${ids.gaze})`"
           pointer-events="none"
         />
 
@@ -451,24 +689,26 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
 
         <!-- Halo de selección dorado para figuras con sprite (con fill="none" para transparencia total) -->
         <circle
-          v-if="node.sprite && selectedNodeId === node.id"
+          v-if="node.sprite && isSelected(node.id)"
           :r="46 * node.scale"
           fill="none"
           stroke="#fbbf24"
           :stroke-width="3.5 * node.scale"
           stroke-dasharray="6 3"
-          filter="url(#node-glow)"
+          :filter="`url(#${ids.nodeGlow})`"
           pointer-events="none"
         />
 
+        <!-- Contenido visual: se atenúa o pasa a gris según el estado de la figura -->
+        <g :opacity="contentOpacity(node)" :filter="contentFilter(node)">
         <!-- Base circular del elemento tradicional (iconos estándar) -->
         <circle
           v-if="!node.figure && !node.sprite"
           :r="(node.figure || node.sprite ? 42 : 36) * node.scale"
           :fill="node.color"
-          :stroke="selectedNodeId === node.id ? '#fbbf24' : '#f8fafc'"
-          :stroke-width="(selectedNodeId === node.id ? 5 : 3) * node.scale"
-          filter="url(#node-glow)"
+          :stroke="isSelected(node.id) ? '#fbbf24' : '#f8fafc'"
+          :stroke-width="(isSelected(node.id) ? 5 : 3) * node.scale"
+          :filter="`url(#${ids.nodeGlow})`"
         />
 
         <!-- Ilustración / Icono (Sapiens o Twemoji) -->
@@ -507,6 +747,27 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
           preserveAspectRatio="xMidYMid meet"
           aria-hidden="true"
         />
+        </g>
+
+        <!-- Estado de la figura (excluida, fallecida, fuera del campo) -->
+        <g
+          v-if="statusOf(node)"
+          class="node-status-badge"
+          :transform="`translate(0 ${-40 * node.scale - 16})`"
+          pointer-events="none"
+        >
+          <rect
+            :x="-badgeWidth(statusOf(node)!.badge) / 2"
+            y="-12"
+            :width="badgeWidth(statusOf(node)!.badge)"
+            height="24"
+            rx="12"
+            :fill="statusOf(node)!.color"
+            stroke="#ffffff"
+            stroke-opacity=".7"
+          />
+          <text y="4.5" fill="#ffffff" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="700">{{ statusOf(node)!.badge }}</text>
+        </g>
 
         <!-- Etiqueta de información / rol (se muestra el texto ingresado o un recuadro editable si está seleccionada) -->
         <g
@@ -515,8 +776,8 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
           role="button"
           tabindex="0"
           :aria-label="`Información: ${node.name}. Clic o doble clic para editar.`"
-          @click.stop="emit('editLabel', node.id)"
-          @dblclick.stop="emit('editLabel', node.id)"
+          @click.stop="editLabel(node.id)"
+          @dblclick.stop="editLabel(node.id)"
         >
           <template v-if="formatNodeLabel(node.name).line2">
             <rect x="-96" :y="node.figure || node.sprite ? 50 : 43" width="192" height="46" rx="10" />
@@ -529,13 +790,13 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
           </template>
         </g>
         <g
-          v-else-if="selectedNodeId === node.id"
+          v-else-if="showsLabelPlaceholder(node.id)"
           class="node-label node-label-empty"
           role="button"
           tabindex="0"
           aria-label="Escribir información o rol para esta figura"
-          @click.stop="emit('editLabel', node.id)"
-          @dblclick.stop="emit('editLabel', node.id)"
+          @click.stop="editLabel(node.id)"
+          @dblclick.stop="editLabel(node.id)"
         >
           <rect x="-86" :y="node.figure || node.sprite ? 52 : 45" width="172" height="36" rx="10" class="node-label-placeholder-rect" />
           <text :y="node.figure || node.sprite ? 75 : 68" class="node-label-placeholder-text">+ Escribir información</text>
@@ -574,8 +835,8 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
     <!-- Estado vacío inicial -->
     <div v-if="nodes.length === 0" class="board-empty" aria-hidden="true">
       <span class="empty-star">✧</span>
-      <strong>Tu espacio de trabajo</strong>
-      <span>Elige una figura de la biblioteca para comenzar</span>
+      <strong>{{ readonly ? 'Sin figuras' : 'Tu espacio de trabajo' }}</strong>
+      <span v-if="!readonly">Elige una figura o una plantilla para comenzar</span>
     </div>
   </div>
 </template>

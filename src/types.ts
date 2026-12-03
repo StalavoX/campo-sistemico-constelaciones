@@ -30,6 +30,15 @@ export interface Archetype {
   figure?: HumanFigure;
 }
 
+export type FigureStatus = 'present' | 'excluded' | 'deceased' | 'outside';
+
+export const figureStatusOptions: { value: FigureStatus; label: string; badge: string; color: string }[] = [
+  { value: 'present', label: 'Presente', badge: '', color: '' },
+  { value: 'excluded', label: 'Excluido/a', badge: 'Excluido/a', color: '#b45309' },
+  { value: 'deceased', label: 'Fallecido/a', badge: 'Fallecido/a', color: '#475569' },
+  { value: 'outside', label: 'Fuera del campo', badge: 'Fuera del campo', color: '#0369a1' },
+];
+
 export interface FieldNode {
   id: string;
   name: string;
@@ -42,6 +51,10 @@ export interface FieldNode {
   rotation: number;
   scale: number;
   phrase?: string;
+  /** Lo que expresa o siente el representante. */
+  notes?: string;
+  /** Ausente equivale a 'present'. */
+  status?: FigureStatus;
 }
 
 export interface SpriteAppearance {
@@ -95,6 +108,8 @@ export interface Session {
   closing: string;
   createdAt: string;
   updatedAt: string;
+  /** Sesión de la que se duplicó esta (imagen inicial para comparar). */
+  sourceSessionId?: string;
   nodes: FieldNode[];
   lines: FieldLine[];
 }

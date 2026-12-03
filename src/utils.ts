@@ -1,4 +1,4 @@
-import type { FieldLine, FieldNode, HumanFigure, Session, SpriteAppearance } from './types';
+import type { FieldLine, FieldNode, FigureStatus, HumanFigure, Session, SpriteAppearance } from './types';
 import { twemojiAssetIds } from './data/twemoji-assets';
 
 export const cloneState = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
@@ -82,6 +82,30 @@ function validateSprite(value: unknown): SpriteAppearance | undefined {
   };
 }
 
+export const NODE_NOTES_LIMIT = 2000;
+const FIGURE_STATUSES: FigureStatus[] = ['present', 'excluded', 'deceased', 'outside'];
+
+export function isFigureStatus(value: unknown): value is FigureStatus {
+  return typeof value === 'string' && (FIGURE_STATUSES as string[]).includes(value);
+}
+
+/** Radio útil del tablero: las figuras se mantienen dentro del reloj. */
+export const FIELD_RADIUS = 466;
+
+/** Limita una posición al círculo del tablero (centro 500,500). */
+export function clampToField(rawX: number, rawY: number): { x: number; y: number } {
+  let x = Math.min(960, Math.max(40, rawX));
+  let y = Math.min(960, Math.max(40, rawY));
+  const dx = x - 500;
+  const dy = y - 500;
+  const distance = Math.hypot(dx, dy);
+  if (distance > FIELD_RADIUS) {
+    x = 500 + (dx / distance) * FIELD_RADIUS;
+    y = 500 + (dy / distance) * FIELD_RADIUS;
+  }
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
 export function createSession(name = 'Nueva sesión'): Session {
   const now = new Date().toISOString();
   return {
@@ -132,6 +156,8 @@ export function validateSession(value: unknown): Session {
       rotation: Number.isFinite(node.rotation) ? normalizeOrientation(node.rotation) : 0,
       scale: Number.isFinite(node.scale) ? Math.min(2.8, Math.max(0.6, node.scale)) : 2.0,
       ...(typeof node.phrase === 'string' && node.phrase.trim() ? { phrase: node.phrase.slice(0, 200) } : {}),
+      ...(typeof node.notes === 'string' && node.notes.trim() ? { notes: node.notes.slice(0, NODE_NOTES_LIMIT) } : {}),
+      ...(isFigureStatus(node.status) && node.status !== 'present' ? { status: node.status } : {}),
       ...(figure ? { figure } : {}),
       ...(sprite ? { sprite } : {}),
     };
@@ -170,6 +196,7 @@ export function validateSession(value: unknown): Session {
     closing: typeof data.closing === 'string' ? data.closing.slice(0, 2000) : '',
     createdAt: typeof data.createdAt === 'string' ? data.createdAt : now,
     updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : now,
+    ...(typeof data.sourceSessionId === 'string' && data.sourceSessionId.length <= 120 ? { sourceSessionId: data.sourceSessionId } : {}),
     nodes,
     lines,
   };
