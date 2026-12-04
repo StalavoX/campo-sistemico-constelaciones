@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { spriteCategories, spriteCategoryOf, type SpriteCategoryId } from '../data/sprites';
 import type { SpriteLibraryItem } from '../types';
 
 const props = defineProps<{
@@ -12,9 +13,61 @@ const emit = defineEmits<{
   (e: 'select', item: SpriteLibraryItem): void;
 }>();
 
+type Filter = SpriteCategoryId | 'all';
+const STORAGE_KEY = 'campo-sistemico-catalog-category';
+
+function loadFilter(): Filter {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved === 'all' || spriteCategories.some((category) => category.id === saved)) return saved as Filter;
+  } catch {
+    // almacenamiento no disponible
+  }
+  return 'all';
+}
+
+const activeFilter = ref<Filter>(loadFilter());
+watch(activeFilter, (value) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, value);
+  } catch {
+    // noop
+  }
+});
+
 const visibleItems = computed(() =>
   props.items.filter((item) => item.isLibraryPrimary !== false),
 );
+
+/** Grupos por categoría, en el orden definido y solo con las que tienen imágenes. */
+const groups = computed(() => {
+  const byCategory = new Map<SpriteCategoryId, SpriteLibraryItem[]>();
+  for (const item of visibleItems.value) {
+    const id = spriteCategoryOf(item);
+    const list = byCategory.get(id) ?? [];
+    list.push(item);
+    byCategory.set(id, list);
+  }
+  return spriteCategories
+    .filter((category) => byCategory.has(category.id))
+    .map((category) => ({ ...category, items: byCategory.get(category.id)! }));
+});
+
+// Si la categoría guardada ya no tiene imágenes, se vuelve a «Todas».
+const effectiveFilter = computed<Filter>(() =>
+  activeFilter.value !== 'all' && !groups.value.some((group) => group.id === activeFilter.value) ? 'all' : activeFilter.value,
+);
+
+const shownGroups = computed(() =>
+  effectiveFilter.value === 'all' ? groups.value : groups.value.filter((group) => group.id === effectiveFilter.value),
+);
+
+const scroller = ref<HTMLElement | null>(null);
+
+function chooseFilter(value: Filter) {
+  activeFilter.value = value;
+  scroller.value?.scrollTo({ top: 0 });
+}
 
 function isItemSelected(item: SpriteLibraryItem): boolean {
   if (!props.selectedSrc) return false;
@@ -39,29 +92,55 @@ function handleSelect(item: SpriteLibraryItem) {
       <small>Coloca imágenes en <code>public/sapiens</code> o <code>public/sprites-3x3</code> para ampliar la biblioteca.</small>
     </div>
 
-    <div v-else class="catalog-grid" role="list">
-      <button
-        v-for="item in visibleItems"
-        :key="item.id"
-        type="button"
-        class="sprite-card"
-        :class="{ 'is-active': isItemSelected(item) }"
-        :title="item.name"
-        :aria-label="item.name"
-        @click="handleSelect(item)"
-      >
-        <span
-          class="sprite-crop"
-          :class="{ 'is-figure': !item.spriteSheet }"
-          :style="{
-            backgroundImage: `url('${item.src}')`,
-            backgroundSize: item.spriteSheet ? '300% 300%' : 'contain',
-            backgroundPosition: item.spriteSheet ? '50% 50%' : 'center center',
-          }"
-        />
-        <span v-if="isItemSelected(item)" class="sprite-badge" aria-hidden="true">✓</span>
-      </button>
-    </div>
+    <template v-else>
+      <div class="catalog-categories" role="group" aria-label="Filtrar por categoría">
+        <button
+          type="button"
+          class="category-chip"
+          :class="{ active: effectiveFilter === 'all' }"
+          :aria-pressed="effectiveFilter === 'all'"
+          @click="chooseFilter('all')"
+        >Todas <span>{{ visibleItems.length }}</span></button>
+        <button
+          v-for="group in groups"
+          :key="group.id"
+          type="button"
+          class="category-chip"
+          :class="{ active: effectiveFilter === group.id }"
+          :aria-pressed="effectiveFilter === group.id"
+          @click="chooseFilter(group.id)"
+        >{{ group.label }} <span>{{ group.items.length }}</span></button>
+      </div>
+
+      <div ref="scroller" class="catalog-scroll">
+        <section v-for="group in shownGroups" :key="group.id" class="catalog-group" :aria-label="group.label">
+          <h3 v-if="effectiveFilter === 'all'" class="catalog-group-title">{{ group.label }} <small>{{ group.items.length }}</small></h3>
+          <div class="catalog-grid" role="list">
+            <button
+              v-for="item in group.items"
+              :key="item.id"
+              type="button"
+              class="sprite-card"
+              :class="{ 'is-active': isItemSelected(item) }"
+              :title="item.name"
+              :aria-label="item.name"
+              @click="handleSelect(item)"
+            >
+              <span
+                class="sprite-crop"
+                :class="{ 'is-figure': !item.spriteSheet }"
+                :style="{
+                  backgroundImage: `url('${item.src}')`,
+                  backgroundSize: item.spriteSheet ? '300% 300%' : 'contain',
+                  backgroundPosition: item.spriteSheet ? '50% 50%' : 'center center',
+                }"
+              />
+              <span v-if="isItemSelected(item)" class="sprite-badge" aria-hidden="true">✓</span>
+            </button>
+          </div>
+        </section>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -74,14 +153,89 @@ function handleSelect(item: SpriteLibraryItem) {
   height: 100%;
 }
 
+.catalog-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.category-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+  color: #b7c1d5;
+  background: rgba(17, 26, 43, 0.9);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.category-chip span {
+  color: #7f8aa3;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.category-chip:hover {
+  border-color: rgba(165, 180, 252, 0.5);
+  color: #eef2ff;
+}
+
+.category-chip.active {
+  border-color: rgba(165, 180, 252, 0.7);
+  color: #ffffff;
+  background: rgba(99, 102, 241, 0.28);
+}
+
+.category-chip.active span {
+  color: #c7d2fe;
+}
+
+.catalog-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.catalog-group + .catalog-group {
+  margin-top: 14px;
+}
+
+.catalog-group-title {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 6px 2px;
+  color: #c7d2fe;
+  background: rgba(17, 24, 39, 0.96);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.catalog-group-title small {
+  color: #7f8aa3;
+  font-size: 10px;
+  letter-spacing: 0;
+}
+
 .catalog-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  overflow-y: auto;
-  align-content: start;
-  min-height: 0;
-  padding-right: 4px;
+  padding: 0;
+  overflow: visible;
 }
 
 .sprite-card {
@@ -169,6 +323,27 @@ function handleSelect(item: SpriteLibraryItem) {
 }
 
 /* Modo claro */
+.theme-light .category-chip {
+  border-color: #cbd5e1;
+  color: #334155;
+  background: #ffffff;
+}
+
+.theme-light .category-chip span {
+  color: #64748b;
+}
+
+.theme-light .category-chip.active {
+  border-color: #6366f1;
+  color: #312e81;
+  background: #eef2ff;
+}
+
+.theme-light .catalog-group-title {
+  color: #4338ca;
+  background: rgba(248, 250, 252, 0.97);
+}
+
 .theme-light .sprite-card {
   border-color: #cbd5e1;
   background: #ffffff;

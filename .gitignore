@@ -6,3 +6,7 @@ Thumbs.db
 node_modules/
 dist/
 coverage/
+
+# Catálogos de imágenes: se generan al ejecutar npm run dev / npm run build
+public/sapiens/manifest.json
+public/sprites-3x3/manifest.json

@@ -189,17 +189,15 @@ describe('dirección de la mirada', () => {
   });
 });
 
-describe('notas, estado y sesión de origen', () => {
+describe('notas y estado de las figuras', () => {
   it('conserva notas y estado válidos de las figuras', () => {
     const result = validateSession({
       ...validSession,
-      sourceSessionId: 'session-0',
       nodes: [
         { ...validSession.nodes[0], notes: 'Siente calor en el pecho', status: 'excluded' },
         { ...validSession.nodes[1], status: 'present' },
       ],
     });
-    expect(result.sourceSessionId).toBe('session-0');
     expect(result.nodes[0]?.notes).toBe('Siente calor en el pecho');
     expect(result.nodes[0]?.status).toBe('excluded');
     expect(result.nodes[1]?.status).toBeUndefined();

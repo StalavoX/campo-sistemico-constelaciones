@@ -196,7 +196,6 @@ export function validateSession(value: unknown): Session {
     closing: typeof data.closing === 'string' ? data.closing.slice(0, 2000) : '',
     createdAt: typeof data.createdAt === 'string' ? data.createdAt : now,
     updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : now,
-    ...(typeof data.sourceSessionId === 'string' && data.sourceSessionId.length <= 120 ? { sourceSessionId: data.sourceSessionId } : {}),
     nodes,
     lines,
   };

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 withDefaults(defineProps<{
-  name: 'spark' | 'plus' | 'copy' | 'menu' | 'close' | 'search' | 'shield' | 'undo' | 'redo' | 'link' | 'grid' | 'center' | 'download' | 'panel' | 'arrow-up-right' | 'trash' | 'up' | 'right' | 'down' | 'left' | 'print' | 'sun' | 'moon' | 'select' | 'columns' | 'present' | 'layout' | 'chevron-down' | 'refresh' | 'exit';
+  name: 'spark' | 'plus' | 'copy' | 'menu' | 'close' | 'search' | 'shield' | 'undo' | 'redo' | 'link' | 'grid' | 'download' | 'panel' | 'arrow-up-right' | 'trash' | 'up' | 'right' | 'down' | 'left' | 'print' | 'sun' | 'moon' | 'select' | 'present' | 'chevron-down' | 'refresh' | 'exit';
   size?: number;
 }>(), {
   size: 18,
@@ -66,11 +66,6 @@ withDefaults(defineProps<{
       <rect x="4" y="14" width="6" height="6" rx="1" />
       <rect x="14" y="14" width="6" height="6" rx="1" />
     </template>
-    <template v-else-if="name === 'center'">
-      <circle cx="12" cy="12" r="8" />
-      <circle cx="12" cy="12" r="3" />
-      <path d="M12 1v3M12 20v3M1 12h3M20 12h3" />
-    </template>
     <template v-else-if="name === 'download'">
       <path d="M12 3v12m-5-5 5 5 5-5" />
       <path d="M5 17v3h14v-3" />
@@ -101,19 +96,11 @@ withDefaults(defineProps<{
       <rect x="13" y="13" width="8" height="8" rx="2" />
       <path d="M13 7h4a2 2 0 0 1 2 2v1M11 17H7a2 2 0 0 1-2-2v-1" stroke-dasharray="2 2" />
     </template>
-    <template v-else-if="name === 'columns'">
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M12 4v16" />
-    </template>
     <template v-else-if="name === 'present'">
       <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />
     </template>
     <template v-else-if="name === 'exit'">
       <path d="M9 4v4a1 1 0 0 1-1 1H4M15 4v4a1 1 0 0 0 1 1h4M20 15h-4a1 1 0 0 0-1 1v4M4 15h4a1 1 0 0 1 1 1v4" />
-    </template>
-    <template v-else-if="name === 'layout'">
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <path d="M3 9h18M9 21V9" />
     </template>
     <template v-else-if="name === 'chevron-down'">
       <path d="m6 9 6 6 6-6" />

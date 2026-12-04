@@ -1,13 +1,48 @@
 import type { FieldNode, SpriteLibraryItem } from '../types';
+import { renamedSpriteFiles } from './sprite-renames';
 
 type SpriteFolder = 'sapiens' | 'sprites-3x3';
 
+// Los archivos se nombran sin tildes ni eñes (p. ej. «mujer-nina-vestido-rosado.png»);
+// al mostrarlos se recuperan las palabras acentuadas más comunes.
+const ACCENTED_WORDS: Record<string, string> = {
+  nino: 'niño', nina: 'niña', ninos: 'niños', ninas: 'niñas', bebe: 'bebé', corazon: 'corazón', corazones: 'corazones',
+  pantalon: 'pantalón', medico: 'médico', policia: 'policía', arbol: 'árbol', angel: 'ángel', colibri: 'colibrí',
+  brujula: 'brújula', camara: 'cámara', arcoiris: 'arcoíris', graduacion: 'graduación', lapida: 'lápida',
+  avion: 'avión', baston: 'bastón', indigena: 'indígena', mascaras: 'máscaras', simbolos: 'símbolos',
+  sueter: 'suéter', metrica: 'métrica', audifonos: 'audífonos', mono: 'moño', tunica: 'túnica',
+};
+
 function getDisplayName(path: string): string {
   const fileName = path.split('/').at(-1) ?? '';
-  const stem = fileName.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim();
-  return stem.split(/\s+/).map((word) =>
-    `${word.charAt(0).toLocaleUpperCase('es')}${word.slice(1).toLocaleLowerCase('es')}`,
-  ).join(' ');
+  const words = fileName
+    .replace(/\.[^.]+$/, '')
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((word) => {
+      const lower = word.toLocaleLowerCase('es');
+      return ACCENTED_WORDS[lower] ?? lower;
+    });
+  const text = words.join(' ');
+  return `${text.charAt(0).toLocaleUpperCase('es')}${text.slice(1)}`;
+}
+
+/** Actualiza las rutas de figuras guardadas con nombres de archivo anteriores. */
+export function migrateRenamedSprites(nodes: FieldNode[]): FieldNode[] {
+  return nodes.map((node) => {
+    if (!node.sprite) return node;
+    const slash = node.sprite.src.lastIndexOf('/');
+    const fileName = node.sprite.src.slice(slash + 1);
+    let decoded = fileName;
+    try {
+      decoded = decodeURIComponent(fileName);
+    } catch {
+      // nombre con % no codificado: se usa tal cual
+    }
+    const renamed = renamedSpriteFiles[decoded];
+    if (!renamed) return node;
+    return { ...node, sprite: { ...node.sprite, src: `${node.sprite.src.slice(0, slash + 1)}${renamed}` } };
+  });
 }
 
 export function parseSpriteManifest(value: unknown, folder: SpriteFolder): SpriteLibraryItem[] {
@@ -66,7 +101,7 @@ export function linkSpriteCounterparts(items: SpriteLibraryItem[]): SpriteLibrar
 }
 
 export function restoreLegacySpriteNodes(nodes: FieldNode[], library: SpriteLibraryItem[]): FieldNode[] {
-  return nodes.map((node) => {
+  return migrateRenamedSprites(nodes).map((node) => {
     if (node.sprite || node.figure || node.icon !== '⭐' || node.color !== '#6366f1' || node.scale !== 1.5) {
       return node;
     }
@@ -146,3 +181,31 @@ export function deleteCustomSprite(id: string): void {
   }
 }
 
+
+// ---- Categorías de la biblioteca --------------------------------------------
+// La categoría se toma de la primera palabra del nombre de archivo
+// (p. ej. «mujer-embarazada.png» → Mujeres). Lo que no coincide va a «Otras».
+export const spriteCategories = [
+  { id: 'mujer', label: 'Mujeres' },
+  { id: 'hombre', label: 'Hombres' },
+  { id: 'familia', label: 'Familia' },
+  { id: 'objeto', label: 'Objetos' },
+  { id: 'otras', label: 'Otras' },
+] as const;
+
+export type SpriteCategoryId = (typeof spriteCategories)[number]['id'];
+
+export function spriteCategoryOf(item: SpriteLibraryItem): SpriteCategoryId {
+  const fileName = item.id.split('/').at(-1) ?? item.id;
+  const firstWord = fileName
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLocaleLowerCase('es')
+    .split(/[^a-z0-9]+/)
+    .find(Boolean) ?? '';
+  const singular = firstWord.replace(/(es|s)$/, '');
+  const match = spriteCategories.find((category) =>
+    category.id !== 'otras' && (category.id === firstWord || category.id === singular || `${category.id}s` === firstWord),
+  );
+  return match?.id ?? 'otras';
+}

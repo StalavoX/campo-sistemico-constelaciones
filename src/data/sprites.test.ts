@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { linkSpriteCounterparts, parseSpriteManifest, restoreLegacySpriteNodes } from './sprites';
+import { linkSpriteCounterparts, migrateRenamedSprites, parseSpriteManifest, restoreLegacySpriteNodes, spriteCategoryOf } from './sprites';
 
 describe('catálogos de sprites precargados', () => {
   it('distingue figuras individuales de hojas 3×3', () => {
@@ -7,7 +7,7 @@ describe('catálogos de sprites precargados', () => {
     const sheets = parseSpriteManifest(['./sprites-3x3/familia-01.png'], 'sprites-3x3');
 
     expect(figures[0]).toMatchObject({
-      name: 'Hombre Adulto',
+      name: 'Hombre adulto',
       category: 'Figuras precargadas',
       spriteSheet: false,
     });
@@ -72,5 +72,34 @@ describe('catálogos de sprites precargados', () => {
   it('rechaza rutas fuera de cada carpeta de recursos', () => {
     expect(() => parseSpriteManifest(['./twemoji/1f60a.svg'], 'sapiens')).toThrow('ruta inválida');
     expect(() => parseSpriteManifest(['./sprites-3x3/../../other.svg'], 'sprites-3x3')).toThrow('ruta inválida');
+  });
+
+  it('muestra nombres legibles con tildes a partir del archivo', () => {
+    const [item] = parseSpriteManifest(['./sapiens/mujer-nina-vestido-rosado-con-corazon.png'], 'sapiens');
+    expect(item?.name).toBe('Mujer niña vestido rosado con corazón');
+  });
+
+  it('actualiza las figuras guardadas con nombres de archivo anteriores', () => {
+    const base = { id: 'a', name: '', icon: '⭐', color: '#6366f1', x: 500, y: 500, rotation: 0, scale: 2 };
+    const [renamed, encoded, untouched] = migrateRenamedSprites([
+      { ...base, sprite: { src: '/sprites-3x3/MUJERES (42).png', direction: 4, spriteSheet: true } },
+      { ...base, sprite: { src: '/sapiens/OBJETOS%20(69).png', direction: 4, spriteSheet: false } },
+      { ...base, sprite: { src: '/sapiens/otra.png', direction: 4, spriteSheet: false } },
+    ]);
+    expect(renamed?.sprite?.src).toBe('/sprites-3x3/mujer-embarazada.png');
+    expect(encoded?.sprite?.src).toBe('/sapiens/objeto-corazon.png');
+    expect(untouched?.sprite?.src).toBe('/sapiens/otra.png');
+  });
+
+  it('asigna la categoría según la primera palabra del archivo', () => {
+    const items = parseSpriteManifest([
+      './sapiens/mujer-embarazada.png',
+      './sapiens/MUJERES (3).png',
+      './sapiens/hombre-rey.png',
+      './sapiens/familia-padres-con-bebe.png',
+      './sapiens/objeto-corazon.png',
+      './sapiens/arbol.png',
+    ], 'sapiens');
+    expect(items.map(spriteCategoryOf)).toEqual(['mujer', 'mujer', 'hombre', 'familia', 'objeto', 'otras']);
   });
 });

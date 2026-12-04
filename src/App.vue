@@ -1,13 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import CompareView from './components/CompareView.vue';
 import FieldBoard from './components/FieldBoard.vue';
 import SessionPicker from './components/SessionPicker.vue';
 import SpriteCatalog from './components/SpriteCatalog.vue';
-import TemplatePicker from './components/TemplatePicker.vue';
 import UiIcon from './components/UiIcon.vue';
 import { loadPreloadedSpriteLibrary, restoreLegacySpriteNodes } from './data/sprites';
-import { buildTemplateNodes, sessionTemplates } from './data/templates';
 import { updateAvailable } from './pwa';
 import { listSessions, removeSession, saveAllSessions, saveSession } from './storage';
 import type { FieldLine, FieldNode, FigureStatus, Session, SpriteLibraryItem } from './types';
@@ -30,12 +27,7 @@ const selectedNodeId = computed<string | null>({
 const selectedLineId = ref<string | null>(null);
 const multiSelectMode = ref(false);
 const presenting = ref(false);
-const templatePickerMode = ref<'new' | 'current' | null>(null);
-const compareOpen = ref(false);
-const exportCompareBoard = ref(false);
 const mainBoardHost = ref<HTMLElement | null>(null);
-const exportStage = ref<HTMLElement | null>(null);
-const reportCompareImage = ref('');
 const connectMode = ref(false);
 const firstConnectionNode = ref<string | null>(null);
 const snapToGrid = ref(false);
@@ -188,7 +180,6 @@ watch(() => JSON.stringify({
   consent: session.value.consent,
   notes: session.value.notes,
   closing: session.value.closing,
-  sourceSessionId: session.value.sourceSessionId,
   nodes: session.value.nodes,
   lines: session.value.lines,
 }), () => {
@@ -387,35 +378,6 @@ function toggleMultiSelect() {
   }
 }
 
-// ---- Plantillas ---------------------------------------------------------------
-async function chooseTemplate(templateId: string | null) {
-  const mode = templatePickerMode.value;
-  templatePickerMode.value = null;
-  const template = sessionTemplates.find((item) => item.id === templateId) ?? null;
-  const nodes = template ? buildTemplateNodes(template, spriteLibrary.value) : [];
-  if (mode === 'new') {
-    const name = template ? `${template.name} · ${new Date().toLocaleDateString('es')}` : `Sesión ${new Date().toLocaleDateString('es')}`;
-    await createNewSession(name, nodes);
-  } else if (template) {
-    session.value.nodes.push(...nodes);
-    selectedNodeIds.value = nodes.map((node) => node.id);
-    selectedLineId.value = null;
-    commitHistory();
-    showToast(`Plantilla «${template.name}» agregada.`);
-  }
-}
-
-// ---- Comparación --------------------------------------------------------------
-const compareSession = computed(() =>
-  session.value.sourceSessionId
-    ? sessions.value.find((item) => item.id === session.value.sourceSessionId && item.id !== session.value.id) ?? null
-    : null,
-);
-
-function setCompareSource(id: string) {
-  session.value.sourceSessionId = id;
-}
-
 // ---- Modo presentación ----------------------------------------------------------
 async function enterPresentation() {
   presenting.value = true;
@@ -463,19 +425,6 @@ function deleteLineById(lineId: string) {
   showToast('Vínculo eliminado');
 }
 
-function centerNodes() {
-  const count = session.value.nodes.length;
-  if (!count) return;
-  const radius = Math.min(290, 90 + count * 13);
-  session.value.nodes.forEach((node, index) => {
-    const angle = (index / count) * Math.PI * 2 - Math.PI / 2;
-    node.x = Math.round(500 + Math.cos(angle) * radius);
-    node.y = Math.round(500 + Math.sin(angle) * radius);
-  });
-  commitHistory();
-  showToast('Elementos distribuidos alrededor del centro.');
-}
-
 function applyLinePreset(preset: typeof relationshipPresets[number]) {
   if (!selectedLine.value) return;
   selectedLine.value.label = preset.label;
@@ -485,11 +434,10 @@ function applyLinePreset(preset: typeof relationshipPresets[number]) {
   commitHistory();
 }
 
-async function createNewSession(name = `Sesión ${new Date().toLocaleDateString('es')}`, nodes: FieldNode[] = []) {
+async function createNewSession() {
   window.clearTimeout(saveTimer);
   await persistSession();
-  const next = createSession(name);
-  next.nodes = nodes;
+  const next = createSession(`Sesión ${new Date().toLocaleDateString('es')}`);
   session.value = next;
   sessions.value.unshift(cloneState(next));
   await persistSession();
@@ -504,7 +452,6 @@ async function duplicateSession() {
   const copy = cloneState(session.value);
   copy.id = crypto.randomUUID();
   copy.name = `${copy.name} (Solución)`;
-  copy.sourceSessionId = session.value.id;
   copy.createdAt = new Date().toISOString();
   copy.updatedAt = copy.createdAt;
   session.value = copy;
@@ -513,7 +460,7 @@ async function duplicateSession() {
   resetHistory();
   selectedNodeId.value = null;
   selectedLineId.value = null;
-  showToast('Se duplicó la constelación. Usa «Comparar» para verla junto a la imagen inicial.');
+  showToast('Se duplicó la constelación como imagen de solución.');
 }
 
 async function switchSession(id: string) {
@@ -729,15 +676,6 @@ async function exportPng() {
 async function printReport() {
   try {
     reportImage.value = await svgDataUrl();
-    reportCompareImage.value = '';
-    if (compareSession.value) {
-      // Se dibuja el tablero de la imagen inicial fuera de pantalla para incluirlo en el informe.
-      exportCompareBoard.value = true;
-      await nextTick();
-      const svg = exportStage.value?.querySelector<SVGSVGElement>('svg.field-board') ?? null;
-      if (svg) reportCompareImage.value = await svgDataUrl(svg);
-      exportCompareBoard.value = false;
-    }
     reportVisible.value = true;
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     window.print();
@@ -745,13 +683,10 @@ async function printReport() {
     showToast(`No se pudo preparar el informe: ${error instanceof Error ? error.message : 'error desconocido'}`);
   } finally {
     reportVisible.value = false;
-    exportCompareBoard.value = false;
   }
 }
 
 function handleKeydown(event: KeyboardEvent) {
-  // Con un diálogo abierto, los atajos del tablero no aplican (cada diálogo maneja su Escape).
-  if (templatePickerMode.value || compareOpen.value) return;
   const target = event.target as HTMLElement;
   const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.isContentEditable;
   const modifier = event.ctrlKey || event.metaKey;
@@ -861,7 +796,7 @@ onUnmounted(() => {
       </a>
       <div class="session-controls">
         <SessionPicker :sessions="sessions" :current-id="session.id" @select="switchSession" />
-        <button class="icon-button" title="Crear nueva sesión" aria-label="Crear nueva sesión" @click="templatePickerMode = 'new'"><UiIcon name="plus" /></button>
+        <button class="icon-button" title="Crear nueva sesión" aria-label="Crear nueva sesión" @click="createNewSession"><UiIcon name="plus" /></button>
         <button class="icon-button" title="Duplicar constelación (Movimiento / Imagen solución)" aria-label="Duplicar constelación" @click="duplicateSession"><UiIcon name="copy" /></button>
       </div>
       <div class="top-actions">
@@ -915,8 +850,6 @@ onUnmounted(() => {
             <button class="tool-button" :class="{ 'tool-active': connectMode }" :aria-pressed="connectMode" title="Conectar dos elementos" @click="toggleConnect"><UiIcon name="link" /> <span class="tool-label">Vínculo</span></button>
             <button class="tool-button" :class="{ 'tool-active': multiSelectMode }" :aria-pressed="multiSelectMode" title="Selección múltiple (también con Shift o Ctrl + clic)" aria-label="Selección múltiple" @click="toggleMultiSelect"><UiIcon name="select" /></button>
             <button class="tool-button" :class="{ 'tool-active': snapToGrid }" :aria-pressed="snapToGrid" title="Ajustar posiciones a cuadrícula" @click="snapToGrid = !snapToGrid"><UiIcon name="grid" /></button>
-            <button class="tool-button" title="Distribuir alrededor del centro" :disabled="!totalCount" @click="centerNodes"><UiIcon name="center" /></button>
-            <button class="tool-button" :class="{ 'tool-active': compareOpen }" title="Comparar con la imagen inicial" aria-label="Comparar con la imagen inicial" @click="compareOpen = true"><UiIcon name="columns" /> <span class="tool-label">Comparar</span></button>
             <button class="tool-button" title="Modo presentación (pantalla completa)" aria-label="Modo presentación" @click="enterPresentation"><UiIcon name="present" /></button>
             <button class="tool-button" title="Exportar mapa a PNG" @click="exportPng"><UiIcon name="download" /> <span class="tool-label">PNG</span></button>
             <span class="toolbar-divider"></span>
@@ -951,9 +884,6 @@ onUnmounted(() => {
             @drag-end="commitHistory"
             @edit-label="editNodeLabel"
           />
-          <button v-if="!totalCount && !presenting" type="button" class="button button-subtle template-cta" @click="templatePickerMode = 'current'">
-            <UiIcon name="layout" :size="16" />Empezar con una plantilla
-          </button>
           <div v-if="presenting" class="presentation-bar">
             <span class="presentation-title">{{ session.name }}</span>
             <button type="button" class="tool-button" :disabled="historyIndex <= 0" title="Deshacer" aria-label="Deshacer" @click="undo"><UiIcon name="undo" /></button>
@@ -1184,28 +1114,6 @@ onUnmounted(() => {
       <button type="button" class="button button-subtle" @click="dismissUpdate">Más tarde</button>
     </div>
 
-    <TemplatePicker
-      v-if="templatePickerMode"
-      :templates="sessionTemplates"
-      :mode="templatePickerMode"
-      @choose="chooseTemplate"
-      @close="templatePickerMode = null"
-    />
-
-    <CompareView
-      v-if="compareOpen"
-      :current="session"
-      :source="compareSession"
-      :sessions="sessions"
-      :theme="theme"
-      @change-source="setCompareSource"
-      @close="compareOpen = false"
-    />
-
-    <!-- Tablero fuera de pantalla para exportar la imagen inicial en el informe -->
-    <div v-if="exportCompareBoard && compareSession" ref="exportStage" class="export-stage" aria-hidden="true">
-      <FieldBoard :nodes="compareSession.nodes" :lines="compareSession.lines" :theme="theme" readonly />
-    </div>
 
     <!-- Sección de informe impreso / PDF -->
     <section v-if="reportVisible" class="print-report" aria-label="Informe de sesión">
@@ -1241,20 +1149,7 @@ onUnmounted(() => {
           <dd>{{ session.closing || 'Sin acuerdos de cierre registrados.' }}</dd>
         </dl>
       </section>
-      <section v-if="reportCompareImage && compareSession" class="report-section report-compare">
-        <h2>Imagen inicial y estado actual</h2>
-        <div class="report-compare-grid">
-          <figure>
-            <img :src="reportCompareImage" alt="Imagen inicial del campo" />
-            <figcaption><strong>Imagen inicial</strong> · {{ compareSession.name }}</figcaption>
-          </figure>
-          <figure>
-            <img :src="reportImage" alt="Estado actual del campo" />
-            <figcaption><strong>Estado actual</strong> · {{ session.name }}</figcaption>
-          </figure>
-        </div>
-      </section>
-      <section v-else class="report-section">
+      <section class="report-section">
         <h2>Mapa del campo</h2>
         <img :src="reportImage" alt="Vista del reloj sistémico con elementos y vínculos" />
       </section>

@@ -836,7 +836,7 @@ function formatNodeLabel(name: string): { line1: string; line2?: string } {
     <div v-if="nodes.length === 0" class="board-empty" aria-hidden="true">
       <span class="empty-star">✧</span>
       <strong>{{ readonly ? 'Sin figuras' : 'Tu espacio de trabajo' }}</strong>
-      <span v-if="!readonly">Elige una figura o una plantilla para comenzar</span>
+      <span v-if="!readonly">Elige una figura de la biblioteca para comenzar</span>
     </div>
   </div>
 </template>

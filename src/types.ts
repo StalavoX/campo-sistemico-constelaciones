@@ -108,8 +108,6 @@ export interface Session {
   closing: string;
   createdAt: string;
   updatedAt: string;
-  /** Sesión de la que se duplicó esta (imagen inicial para comparar). */
-  sourceSessionId?: string;
   nodes: FieldNode[];
   lines: FieldLine[];
 }
