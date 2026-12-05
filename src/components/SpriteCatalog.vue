@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { spriteCategories, spriteCategoryOf, type SpriteCategoryId } from '../data/sprites';
 import type { SpriteLibraryItem } from '../types';
 
@@ -63,9 +63,12 @@ const shownGroups = computed(() =>
 );
 
 const scroller = ref<HTMLElement | null>(null);
+const hoveredItem = ref<SpriteLibraryItem | null>(null);
+const previewPos = ref({ x: 0, y: 0 });
 
 function chooseFilter(value: Filter) {
   activeFilter.value = value;
+  hoveredItem.value = null;
   scroller.value?.scrollTo({ top: 0 });
 }
 
@@ -76,13 +79,42 @@ function isItemSelected(item: SpriteLibraryItem): boolean {
   return false;
 }
 
-function handleSelect(item: SpriteLibraryItem) {
-  // Si el elemento es una figura emparejada con una hoja 3x3, pasar la hoja 3x3 para que el tablero tenga las 9 miradas
-  const targetItem = item.equivalentId && !item.spriteSheet
+function getPreviewItem(item: SpriteLibraryItem): SpriteLibraryItem {
+  return item.equivalentId && !item.spriteSheet
     ? props.items.find((candidate) => candidate.id === item.equivalentId && candidate.spriteSheet) ?? item
     : item;
-  emit('select', targetItem);
 }
+
+function handleSelect(item: SpriteLibraryItem) {
+  hoveredItem.value = null;
+  // Si el elemento es una figura emparejada con una hoja 3x3, pasar la hoja 3x3 para que el tablero tenga las 9 miradas
+  emit('select', getPreviewItem(item));
+}
+
+function onCardPointerEnter(event: PointerEvent, item: SpriteLibraryItem) {
+  if (event.pointerType === 'touch') return;
+  const target = event.currentTarget as HTMLElement | null;
+  if (!target) return;
+  const rect = target.getBoundingClientRect();
+  const previewSize = 184;
+  const margin = 12;
+  const rightCandidate = rect.right + 14;
+  const x = rightCandidate + previewSize <= window.innerWidth - margin
+    ? rightCandidate
+    : Math.max(margin, rect.left - previewSize - 14);
+  const rawY = rect.top + rect.height / 2 - previewSize / 2;
+  const y = Math.min(Math.max(margin, rawY), window.innerHeight - previewSize - margin);
+  previewPos.value = { x: Math.round(x), y: Math.round(y) };
+  hoveredItem.value = getPreviewItem(item);
+}
+
+function clearHover() {
+  hoveredItem.value = null;
+}
+
+onUnmounted(() => {
+  hoveredItem.value = null;
+});
 </script>
 
 <template>
@@ -112,7 +144,7 @@ function handleSelect(item: SpriteLibraryItem) {
         >{{ group.label }} <span>{{ group.items.length }}</span></button>
       </div>
 
-      <div ref="scroller" class="catalog-scroll">
+      <div ref="scroller" class="catalog-scroll" @scroll="clearHover" @pointerleave="clearHover">
         <section v-for="group in shownGroups" :key="group.id" class="catalog-group" :aria-label="group.label">
           <h3 v-if="effectiveFilter === 'all'" class="catalog-group-title">{{ group.label }} <small>{{ group.items.length }}</small></h3>
           <div class="catalog-grid" role="list">
@@ -124,6 +156,8 @@ function handleSelect(item: SpriteLibraryItem) {
               :class="{ 'is-active': isItemSelected(item) }"
               :title="item.name"
               :aria-label="item.name"
+              @pointerenter="onCardPointerEnter($event, item)"
+              @pointerleave="clearHover"
               @click="handleSelect(item)"
             >
               <span
@@ -140,6 +174,25 @@ function handleSelect(item: SpriteLibraryItem) {
           </div>
         </section>
       </div>
+
+      <Teleport to="body">
+        <div
+          v-if="hoveredItem"
+          class="sprite-hover-preview"
+          :class="{ 'theme-light': theme === 'light' }"
+          :style="{ left: `${previewPos.x}px`, top: `${previewPos.y}px` }"
+          aria-hidden="true"
+        >
+          <span
+            class="sprite-hover-crop"
+            :style="{
+              backgroundImage: `url('${hoveredItem.src}')`,
+              backgroundSize: hoveredItem.spriteSheet ? '300% 300%' : 'contain',
+              backgroundPosition: hoveredItem.spriteSheet ? '50% 50%' : 'center center',
+            }"
+          />
+        </div>
+      </Teleport>
     </template>
   </div>
 </template>
@@ -232,9 +285,9 @@ function handleSelect(item: SpriteLibraryItem) {
 
 .catalog-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
   gap: 8px;
-  padding: 0;
+  padding: 4px 2px 6px;
   overflow: visible;
 }
 
@@ -244,20 +297,22 @@ function handleSelect(item: SpriteLibraryItem) {
   justify-content: center;
   align-items: center;
   aspect-ratio: 1;
-  padding: 6px;
+  padding: 5px;
   border: 1px solid rgba(148, 163, 184, 0.18);
   border-radius: 12px;
   background: rgba(30, 41, 59, 0.7);
   color: #e2e8f0;
   cursor: pointer;
-  transition: all 0.16s ease-out;
+  transition: transform 0.16s ease-out, border-color 0.16s ease-out, background 0.16s ease-out, box-shadow 0.16s ease-out;
 }
 
 .sprite-card:hover {
+  z-index: 4;
   border-color: #818cf8;
-  background: rgba(49, 46, 129, 0.35);
+  background: rgba(49, 46, 129, 0.42);
   color: #ffffff;
-  transform: translateY(-2px);
+  transform: translateY(-2px) scale(1.06);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.45);
 }
 
 .sprite-card.is-active {
@@ -267,18 +322,61 @@ function handleSelect(item: SpriteLibraryItem) {
 }
 
 .sprite-crop {
-  width: 52px;
-  height: 52px;
+  width: 78%;
+  height: 78%;
   max-width: 100%;
   max-height: 100%;
   border-radius: 8px;
   background-color: transparent !important;
   background-repeat: no-repeat;
-  transition: transform 0.15s;
+  transition: transform 0.18s ease-out;
 }
 
 .sprite-card:hover .sprite-crop {
-  transform: scale(1.08);
+  transform: scale(1.26);
+}
+
+.sprite-hover-preview {
+  position: fixed;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 184px;
+  height: 184px;
+  padding: 12px;
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  border-radius: 18px;
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  pointer-events: none;
+  animation: hover-preview-in 0.14s ease-out;
+}
+
+.sprite-hover-preview.theme-light {
+  border-color: rgba(79, 70, 229, 0.38);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(79, 70, 229, 0.1);
+}
+
+.sprite-hover-crop {
+  display: block;
+  width: 156px;
+  height: 156px;
+  background-color: transparent !important;
+  background-repeat: no-repeat;
+}
+
+@keyframes hover-preview-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .sprite-name {

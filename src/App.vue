@@ -33,6 +33,138 @@ const firstConnectionNode = ref<string | null>(null);
 const snapToGrid = ref(false);
 const showCatalog = ref(false);
 const showDetails = ref(false);
+const CATALOG_DEFAULT_WIDTH = 280;
+const CATALOG_MIN_WIDTH = 190;
+const CATALOG_MAX_WIDTH = 540;
+const DETAILS_DEFAULT_WIDTH = 300;
+const DETAILS_MIN_WIDTH = 220;
+const DETAILS_MAX_WIDTH = 560;
+const MIN_CENTER_WIDTH = 320;
+
+function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = Number(localStorage.getItem(key));
+    if (!Number.isFinite(raw) || raw <= 0) return fallback;
+    return Math.min(max, Math.max(min, Math.round(raw)));
+  } catch {
+    return fallback;
+  }
+}
+
+function readStoredFlag(key: string, fallback = false): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return fallback;
+  }
+}
+
+function saveStoredSetting(key: string, value: string) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+  } catch {
+    // noop
+  }
+}
+
+const catalogWidth = ref(readStoredNumber('campo-sistemico-catalog-width', CATALOG_DEFAULT_WIDTH, CATALOG_MIN_WIDTH, CATALOG_MAX_WIDTH));
+const detailsWidth = ref(readStoredNumber('campo-sistemico-details-width', DETAILS_DEFAULT_WIDTH, DETAILS_MIN_WIDTH, DETAILS_MAX_WIDTH));
+const catalogCollapsed = ref(readStoredFlag('campo-sistemico-catalog-collapsed', false));
+const detailsCollapsed = ref(readStoredFlag('campo-sistemico-details-collapsed', false));
+const resizingSide = ref<'left' | 'right' | null>(null);
+const workspaceEl = ref<HTMLElement | null>(null);
+
+watch(catalogWidth, (value) => saveStoredSetting('campo-sistemico-catalog-width', String(value)));
+watch(detailsWidth, (value) => saveStoredSetting('campo-sistemico-details-width', String(value)));
+watch(catalogCollapsed, (value) => saveStoredSetting('campo-sistemico-catalog-collapsed', value ? '1' : '0'));
+watch(detailsCollapsed, (value) => saveStoredSetting('campo-sistemico-details-collapsed', value ? '1' : '0'));
+
+function isMobileViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth <= 900;
+}
+
+function hideCatalogPanel() {
+  if (isMobileViewport()) {
+    showCatalog.value = false;
+  } else {
+    catalogCollapsed.value = true;
+  }
+}
+
+function hideDetailsPanel() {
+  if (isMobileViewport()) {
+    showDetails.value = false;
+  } else {
+    detailsCollapsed.value = true;
+  }
+}
+
+function clampPanelWidthsToViewport() {
+  const totalWidth = workspaceEl.value?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0);
+  if (!totalWidth || isMobileViewport()) return;
+
+  const rightSpace = detailsCollapsed.value ? 0 : detailsWidth.value;
+  const maxLeft = Math.max(CATALOG_MIN_WIDTH, Math.min(CATALOG_MAX_WIDTH, totalWidth - rightSpace - MIN_CENTER_WIDTH));
+  if (catalogWidth.value > maxLeft) catalogWidth.value = maxLeft;
+
+  const leftSpace = catalogCollapsed.value ? 0 : catalogWidth.value;
+  const maxRight = Math.max(DETAILS_MIN_WIDTH, Math.min(DETAILS_MAX_WIDTH, totalWidth - leftSpace - MIN_CENTER_WIDTH));
+  if (detailsWidth.value > maxRight) detailsWidth.value = maxRight;
+}
+
+function adjustPanelWidthByStep(side: 'left' | 'right', delta: number) {
+  const totalWidth = workspaceEl.value?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+  if (side === 'left') {
+    const maxLeft = Math.max(CATALOG_MIN_WIDTH, Math.min(CATALOG_MAX_WIDTH, totalWidth - (detailsCollapsed.value ? 0 : detailsWidth.value) - MIN_CENTER_WIDTH));
+    catalogWidth.value = Math.min(maxLeft, Math.max(CATALOG_MIN_WIDTH, catalogWidth.value + delta));
+  } else {
+    const maxRight = Math.max(DETAILS_MIN_WIDTH, Math.min(DETAILS_MAX_WIDTH, totalWidth - (catalogCollapsed.value ? 0 : catalogWidth.value) - MIN_CENTER_WIDTH));
+    detailsWidth.value = Math.min(maxRight, Math.max(DETAILS_MIN_WIDTH, detailsWidth.value + delta));
+  }
+}
+
+function resetPanelWidth(side: 'left' | 'right') {
+  if (side === 'left') {
+    catalogWidth.value = CATALOG_DEFAULT_WIDTH;
+  } else {
+    detailsWidth.value = DETAILS_DEFAULT_WIDTH;
+  }
+  clampPanelWidthsToViewport();
+}
+
+function onResizeMove(event: PointerEvent) {
+  if (!resizingSide.value || !workspaceEl.value) return;
+  const rect = workspaceEl.value.getBoundingClientRect();
+  if (resizingSide.value === 'left') {
+    const raw = event.clientX - rect.left;
+    const maxLeft = Math.max(CATALOG_MIN_WIDTH, Math.min(CATALOG_MAX_WIDTH, rect.width - (detailsCollapsed.value ? 0 : detailsWidth.value) - MIN_CENTER_WIDTH));
+    catalogWidth.value = Math.round(Math.min(maxLeft, Math.max(CATALOG_MIN_WIDTH, raw)));
+  } else {
+    const raw = rect.right - event.clientX;
+    const maxRight = Math.max(DETAILS_MIN_WIDTH, Math.min(DETAILS_MAX_WIDTH, rect.width - (catalogCollapsed.value ? 0 : catalogWidth.value) - MIN_CENTER_WIDTH));
+    detailsWidth.value = Math.round(Math.min(maxRight, Math.max(DETAILS_MIN_WIDTH, raw)));
+  }
+}
+
+function stopResize() {
+  if (!resizingSide.value) return;
+  resizingSide.value = null;
+  window.removeEventListener('pointermove', onResizeMove);
+  window.removeEventListener('pointerup', stopResize);
+  window.removeEventListener('pointercancel', stopResize);
+}
+
+function startResize(side: 'left' | 'right', event: PointerEvent) {
+  if (isMobileViewport()) return;
+  event.preventDefault();
+  resizingSide.value = side;
+  window.addEventListener('pointermove', onResizeMove);
+  window.addEventListener('pointerup', stopResize);
+  window.addEventListener('pointercancel', stopResize);
+}
+
 const largeText = ref(false);
 const theme = ref<'dark' | 'light'>(
   (typeof localStorage !== 'undefined' && localStorage.getItem('campo-sistemico-theme') === 'light') ? 'light' : 'dark',
@@ -223,7 +355,7 @@ function activateNode(id: string, additive = false) {
   if (!id) {
     selectedNodeId.value = null;
     selectedLineId.value = null;
-    showDetails.value = true;
+    if (isMobileViewport()) showDetails.value = true;
     return;
   }
   if (!connectMode.value) {
@@ -235,7 +367,7 @@ function activateNode(id: string, additive = false) {
       selectedNodeId.value = id;
     }
     selectedLineId.value = null;
-    showDetails.value = true;
+    if (isMobileViewport()) showDetails.value = true;
     return;
   }
   if (!firstConnectionNode.value) {
@@ -258,7 +390,7 @@ function activateNode(id: string, additive = false) {
       selectedLineId.value = session.value.lines.at(-1)!.id;
       selectedNodeId.value = null;
       commitHistory();
-      showDetails.value = true;
+      if (isMobileViewport()) showDetails.value = true;
     }
     connectMode.value = false;
     firstConnectionNode.value = null;
@@ -284,13 +416,13 @@ function moveNode(id: string, x: number, y: number) {
 function handleStagePointerDown(event: PointerEvent) {
   const target = event.target as HTMLElement | null;
   // El tablero gestiona sus propios clics (incluido el desplazamiento con zoom).
-  if (target?.closest('.board-wrap, [data-node-id], [data-line-id], button, a, input, textarea, .canvas-toolbar, .presentation-bar')) {
+  if (target?.closest('.board-wrap, [data-node-id], [data-line-id], button, a, input, textarea, .canvas-toolbar, .presentation-bar, .panel-reopen-tab')) {
     return;
   }
   if (!connectMode.value) {
     selectedNodeId.value = null;
     selectedLineId.value = null;
-    showDetails.value = true;
+    if (isMobileViewport()) showDetails.value = true;
   }
 }
 
@@ -748,6 +880,8 @@ onMounted(async () => {
   window.addEventListener('keydown', handleKeydown);
   window.addEventListener('beforeinstallprompt', onBeforeInstall);
   document.addEventListener('fullscreenchange', onFullscreenChange);
+  window.addEventListener('resize', clampPanelWidthsToViewport);
+  clampPanelWidthsToViewport();
   try {
     spriteLibrary.value = await loadPreloadedSpriteLibrary();
   } catch (error) {
@@ -773,6 +907,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('beforeinstallprompt', onBeforeInstall);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
+  window.removeEventListener('resize', clampPanelWidthsToViewport);
+  stopResize();
   window.clearTimeout(saveTimer);
   window.clearTimeout(toastTimer);
   window.clearTimeout(keyboardMoveTimer);
@@ -817,12 +953,32 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <div class="workspace">
+    <div
+      ref="workspaceEl"
+      class="workspace"
+      :class="{
+        'catalog-collapsed': catalogCollapsed,
+        'details-collapsed': detailsCollapsed,
+        'is-resizing': resizingSide !== null,
+      }"
+      :style="{
+        '--catalog-width': `${catalogWidth}px`,
+        '--details-width': `${detailsWidth}px`,
+      }"
+    >
       <aside class="catalog-panel" :class="{ 'mobile-open': showCatalog }">
         <div class="panel-heading">
           <div><span class="eyebrow">BIBLIOTECA</span><h2>Personajes</h2></div>
           <span class="count-pill">{{ spriteLibraryCount }}</span>
-          <button class="icon-button mobile-close" aria-label="Cerrar biblioteca" @click="showCatalog = false"><UiIcon name="close" /></button>
+          <button
+            type="button"
+            class="icon-button panel-collapse-btn"
+            title="Ocultar biblioteca"
+            aria-label="Ocultar biblioteca"
+            @click="hideCatalogPanel"
+          >
+            <UiIcon name="left" />
+          </button>
         </div>
         <SpriteCatalog
           :items="spriteLibrary"
@@ -833,6 +989,21 @@ onUnmounted(() => {
         <div class="privacy-note">
           <span><UiIcon name="shield" :size="20" /></span>
           <div><p>Imágenes locales, sin envío a servidores.</p><small>Para ampliar la biblioteca, agrega imágenes en public/sapiens o public/sprites-3x3.</small></div>
+        </div>
+        <div
+          class="panel-resizer panel-resizer-left"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Cambiar ancho de la biblioteca de personajes"
+          tabindex="0"
+          title="Arrastra para ampliar o reducir (doble clic para restablecer)"
+          @pointerdown.prevent="startResize('left', $event)"
+          @dblclick="resetPanelWidth('left')"
+          @keydown.left.prevent="adjustPanelWidthByStep('left', -16)"
+          @keydown.right.prevent="adjustPanelWidthByStep('left', 16)"
+          @keydown.home.prevent="resetPanelWidth('left')"
+        >
+          <span class="resizer-grip" aria-hidden="true" />
         </div>
       </aside>
 
@@ -864,6 +1035,28 @@ onUnmounted(() => {
           :class="{ 'connection-mode': connectMode, 'multi-select-mode': multiSelectMode }"
           @pointerdown="handleStagePointerDown"
         >
+          <button
+            v-if="catalogCollapsed"
+            type="button"
+            class="panel-reopen-tab panel-reopen-left"
+            title="Mostrar biblioteca de personajes"
+            aria-label="Mostrar biblioteca de personajes"
+            @click="catalogCollapsed = false; clampPanelWidthsToViewport()"
+          >
+            <UiIcon name="right" :size="15" />
+            <span>Personajes</span>
+          </button>
+          <button
+            v-if="detailsCollapsed"
+            type="button"
+            class="panel-reopen-tab panel-reopen-right"
+            title="Mostrar panel de propiedades"
+            aria-label="Mostrar panel de propiedades"
+            @click="detailsCollapsed = false; clampPanelWidthsToViewport()"
+          >
+            <UiIcon name="left" :size="15" />
+            <span>Propiedades</span>
+          </button>
           <div class="canvas-meta"><span><b>{{ totalCount }}</b> elementos</span><span class="meta-dot"></span><span><b>{{ session.lines.length }}</b> vínculos</span></div>
           <div v-if="connectMode" class="mode-banner"><UiIcon name="link" :size="16" />{{ firstConnectionNode ? 'Selecciona el segundo elemento' : 'Selecciona el primer elemento' }} <button @click="toggleConnect">Cancelar</button></div>
           <div v-else-if="multiSelectMode" class="mode-banner"><UiIcon name="select" :size="16" />Selección múltiple · {{ selectedNodeIds.length }} {{ selectedNodeIds.length === 1 ? 'figura' : 'figuras' }} <button @click="toggleMultiSelect">Terminar</button></div>
@@ -878,7 +1071,7 @@ onUnmounted(() => {
             :multi-select="multiSelectMode"
             :theme="theme"
             @activate="activateNode"
-            @select-line="selectedLineId = $event; selectedNodeId = null; showDetails = true"
+            @select-line="selectedLineId = $event; selectedNodeId = null; if (isMobileViewport()) showDetails = true"
             @delete-line="deleteLineById"
             @move="moveNode"
             @drag-end="commitHistory"
@@ -895,10 +1088,34 @@ onUnmounted(() => {
       </main>
 
       <aside class="details-panel" :class="{ 'mobile-open': showDetails }">
+        <div
+          class="panel-resizer panel-resizer-right"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Cambiar ancho del panel de propiedades"
+          tabindex="0"
+          title="Arrastra para ampliar o reducir (doble clic para restablecer)"
+          @pointerdown.prevent="startResize('right', $event)"
+          @dblclick="resetPanelWidth('right')"
+          @keydown.left.prevent="adjustPanelWidthByStep('right', 16)"
+          @keydown.right.prevent="adjustPanelWidthByStep('right', -16)"
+          @keydown.home.prevent="resetPanelWidth('right')"
+        >
+          <span class="resizer-grip" aria-hidden="true" />
+        </div>
         <div class="panel-heading">
           <div><span class="eyebrow">PROPIEDADES</span><h2>{{ selectedLine ? 'Vínculo' : selectedNode ? 'Elemento' : selectedNodeIds.length > 1 ? `${selectedNodeIds.length} figuras` : 'Sesión' }}</h2></div>
-          <button class="icon-button mobile-close" aria-label="Cerrar detalles" @click="showDetails = false"><UiIcon name="close" /></button>
+          <button
+            type="button"
+            class="icon-button panel-collapse-btn"
+            title="Ocultar propiedades"
+            aria-label="Ocultar propiedades"
+            @click="hideDetailsPanel"
+          >
+            <UiIcon name="right" />
+          </button>
         </div>
+        <div class="details-panel-scroll">
 
         <!-- Propiedades del elemento seleccionado -->
         <template v-if="selectedNode">
@@ -1102,6 +1319,7 @@ onUnmounted(() => {
           </div>
           <p class="disclaimer">Las notas son registros de trabajo; esta herramienta no realiza diagnósticos ni interpreta resultados.</p>
         </template>
+        </div>
       </aside>
     </div>
 
