@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
-import { spriteCategories, spriteCategoryOf, type SpriteCategoryId } from '../data/sprites';
+import { sortCategorySprites, spriteCategories, spriteCategoryOf, type SpriteCategoryId } from '../data/sprites';
 import type { SpriteLibraryItem } from '../types';
 
 const props = defineProps<{
@@ -50,7 +50,7 @@ const groups = computed(() => {
   }
   return spriteCategories
     .filter((category) => byCategory.has(category.id))
-    .map((category) => ({ ...category, items: byCategory.get(category.id)! }));
+    .map((category) => ({ ...category, items: sortCategorySprites(byCategory.get(category.id)!) }));
 });
 
 // Si la categoría guardada ya no tiene imágenes, se vuelve a «Todas».

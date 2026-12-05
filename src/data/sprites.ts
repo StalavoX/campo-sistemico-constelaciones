@@ -209,3 +209,19 @@ export function spriteCategoryOf(item: SpriteLibraryItem): SpriteCategoryId {
   );
   return match?.id ?? 'otras';
 }
+
+const FEATURED_SPRITE_ORDER: Record<string, number> = {
+  objetoperro: 0,
+  objetogato: 1,
+};
+
+export function sortCategorySprites(items: SpriteLibraryItem[]): SpriteLibraryItem[] {
+  return items
+    .map((item, index) => ({
+      item,
+      index,
+      rank: FEATURED_SPRITE_ORDER[getPairingKey(item)] ?? Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map((entry) => entry.item);
+}

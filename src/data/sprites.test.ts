@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { linkSpriteCounterparts, migrateRenamedSprites, parseSpriteManifest, restoreLegacySpriteNodes, spriteCategoryOf } from './sprites';
+import { linkSpriteCounterparts, migrateRenamedSprites, parseSpriteManifest, restoreLegacySpriteNodes, sortCategorySprites, spriteCategoryOf } from './sprites';
 
 describe('catálogos de sprites precargados', () => {
   it('distingue figuras individuales de hojas 3×3', () => {
@@ -101,5 +101,23 @@ describe('catálogos de sprites precargados', () => {
       './sapiens/arbol.png',
     ], 'sapiens');
     expect(items.map(spriteCategoryOf)).toEqual(['mujer', 'mujer', 'hombre', 'familia', 'objeto', 'otras']);
+  });
+
+  it('ubica perro y gato al inicio de su categoría manteniendo el orden del resto', () => {
+    const items = parseSpriteManifest([
+      './sapiens/objeto-agua.png',
+      './sapiens/objeto-corazon.png',
+      './sapiens/objeto-gato.png',
+      './sapiens/objeto-llave.png',
+      './sapiens/objeto-perro.png',
+    ], 'sapiens');
+
+    expect(sortCategorySprites(items).map((item) => item.id)).toEqual([
+      './sapiens/objeto-perro.png',
+      './sapiens/objeto-gato.png',
+      './sapiens/objeto-agua.png',
+      './sapiens/objeto-corazon.png',
+      './sapiens/objeto-llave.png',
+    ]);
   });
 });
